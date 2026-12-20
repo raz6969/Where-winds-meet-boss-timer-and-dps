@@ -28,3 +28,4 @@ If you find it useful: https://ko-fi.com/gujanig
 
 
 You may read the source and use the released program idgaf man idc just make it better
+Thanks to Yu Seolha (유설하) for guiding me
