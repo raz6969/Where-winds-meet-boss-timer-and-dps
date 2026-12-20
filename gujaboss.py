@@ -12,7 +12,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 import webbrowser
 from tkinter import colorchooser
-from collections import Counter
+from collections import Counter, deque
 import mss
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -24,6 +24,10 @@ try:
     import pystray
 except Exception:
     pystray = None
+try:
+    import cv2
+except Exception:
+    cv2 = None
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
 except Exception:
@@ -89,10 +93,11 @@ PANEL = '#161616'
 GOLD = '#d4af37'
 GOLD_DIM = '#7a6522'
 TEXT = '#e8d9a8'
-DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'reset_hotkey': 'F10', 'save_hotkey': '', 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
+DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
 
 def load_config():
     cfg = dict(DEFAULT)
+    cfg['auto_profiles'] = {}
     loaded = None
     for path in (CONFIG, LEGACY_CONFIG):
         try:
@@ -102,6 +107,12 @@ def load_config():
             break
         except Exception:
             continue
+    if loaded is not None:
+        for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
+            if isinstance(cfg.get(k), dict) and 'source' not in cfg[k]:
+                cfg[k] = dict(cfg[k], source='manual')
+    if not isinstance(cfg.get('auto_profiles'), dict):
+        cfg['auto_profiles'] = {}
     if loaded is not None and loaded.get('cfg_ver', 1) < 2:
         cfg['stop_at_zero'] = False
     if loaded is not None and 'auto_hide' not in loaded:
@@ -314,6 +325,24 @@ def make_templates(pil_img):
 def best_match(gray, templates, scales=None):
     best = (-1.0, None)
     H, W = gray.shape
+    if cv2 is not None:
+        if float(gray.std()) < 0.005:
+            return best
+        g = np.ascontiguousarray(gray, dtype=np.float32)
+        for s, tz, _norm in templates:
+            if scales is not None and s not in scales:
+                continue
+            th, tw = tz.shape
+            if th > H or tw > W:
+                continue
+            res = cv2.matchTemplate(g, tz, cv2.TM_CCOEFF_NORMED)
+            _, sc, _, (x, y) = cv2.minMaxLoc(res)
+            if not math.isfinite(sc) or sc <= best[0]:
+                continue
+            if float(g[y:y + th, x:x + tw].std()) < 0.005:
+                continue
+            best = (float(sc), s)
+        return best
     g2 = gray * gray
     for s, tz, norm in templates:
         if scales is not None and s not in scales:
@@ -470,14 +499,14 @@ def parse_damage(text):
     t = (text or '').strip().replace(' ', '')
     if re.fullmatch('\\d{1,3}(?:[.,]\\d{3})+', t):
         return int(re.sub('[.,]', '', t))
-    m = re.fullmatch('(\\d+(?:[.,]\\d+)?)([kKmMbB\\u4e07\\u4ebf])?', t)
+    m = re.fullmatch('(\\d+(?:[.,]\\d+)?)([kKmMbB\\u4e07\\u4ebf\\u842c\\u5104])?', t)
     if not m:
         return None
     num = float(m.group(1).replace(',', '.'))
-    mult = {'k': 1000.0, 'm': 1000000.0, 'b': 1000000000.0, '万': 10000.0, '亿': 100000000.0}.get((m.group(2) or '').lower(), 1)
+    mult = {'k': 1000.0, 'm': 1000000.0, 'b': 1000000000.0, '万': 10000.0, '亿': 100000000.0, '萬': 10000.0, '億': 100000000.0}.get((m.group(2) or '').lower(), 1)
     return int(num * mult)
-_NUM_TAIL = re.compile('^(.*?[A-Za-z\\u4e00-\\u9fff\\u2026\\.])\\s*(\\d[\\d,\\.]*\\s*[kKmMbB\\u4e07\\u4ebf]?)\\s*$')
-_HEADER_KEY = name_key('Total Damage')
+_NUM_TAIL = re.compile('^(.*?[A-Za-z\\u4e00-\\u9fff\\u2026\\.])\\s*(\\d[\\d,\\.]*\\s*[kKmMbB\\u4e07\\u4ebf\\u842c\\u5104]?)\\s*$')
+_HEADER_KEYS = (name_key('Total Damage'), name_key('伤害总量'), name_key('傷害總量'))
 
 def parse_damage_rows(lines):
     names, nums = ([], [])
@@ -496,7 +525,7 @@ def parse_damage_rows(lines):
             continue
         if sum((ch.isalpha() for ch in t)) >= 2:
             names.append(ln)
-    names = [n for n in names if difflib.SequenceMatcher(None, name_key(n['text']), _HEADER_KEY).ratio() < 0.8]
+    names = [n for n in names if max((difflib.SequenceMatcher(None, name_key(n['text']), hk).ratio() for hk in _HEADER_KEYS)) < 0.8]
     rows, used = ([], set())
     for nm in sorted(nums, key=lambda d: d['y0'] + d['y1']):
         yc = (nm['y0'] + nm['y1']) / 2
@@ -846,6 +875,569 @@ class OcrWorker(threading.Thread):
                 lines = []
             self.out.put((kind, ts, lines, fid))
 
+_SKIP_CLASSES = {'Progman', 'WorkerW', 'Shell_TrayWnd'}
+
+def hud_scale(frame):
+    h, w = frame.shape[:2]
+    return min(h, w * 9 / 16)
+
+def hud_rect(frame, left, top, right, bottom):
+    h, w = frame.shape[:2]
+    x, y = (max(0, round(left)), max(0, round(top)))
+    return [x, y, max(0, min(w, round(right)) - x), max(0, min(h, round(bottom)) - y)]
+
+def _in_any_rect(cx, cy, rects):
+    for rx, ry, rw, rh in rects:
+        if rx <= cx <= rx + rw and ry <= cy <= ry + rh:
+            return True
+    return False
+
+def _rects_overlap(a, b):
+    return not (a[0] + a[2] <= b[0] or b[0] + b[2] <= a[0] or a[1] + a[3] <= b[1] or b[1] + b[3] <= a[1])
+
+def trim_letterbox(frame):
+    h, w = frame.shape[:2]
+    if h < 180 or w < 320:
+        return (0, 0, w, h)
+    dark = frame[:, :, :3].max(axis=2) <= 10
+    row_dark = dark.mean(axis=1) >= 0.99
+    col_dark = dark.mean(axis=0) >= 0.99
+    max_y, max_x = (h // 3, w // 3)
+    top = bot = left = right = 0
+    while top < max_y and row_dark[top]:
+        top += 1
+    while bot < max_y and row_dark[h - 1 - bot]:
+        bot += 1
+    while left < max_x and col_dark[left]:
+        left += 1
+    while right < max_x and col_dark[w - 1 - right]:
+        right += 1
+    if abs(top - bot) > max(4, int(0.01 * h)):
+        top = bot = 0
+    if abs(left - right) > max(4, int(0.01 * w)):
+        left = right = 0
+    nw, nh = (w - left - right, h - top - bot)
+    if nw < max(320, int(0.5 * w)) or nh < max(180, int(0.5 * h)):
+        return (0, 0, w, h)
+    return (left, top, nw, nh)
+
+def _valid_client(win, own_pid):
+    if not win.get('visible') or win.get('iconic') or win.get('cloaked'):
+        return None
+    if win.get('pid') == own_pid or win.get('cls') in _SKIP_CLASSES:
+        return None
+    w, h = (int(win.get('width', 0)), int(win.get('height', 0)))
+    if w < 640 or h < 360 or not (1.0 <= w / h <= 4.0):
+        return None
+    return {'left': int(win['left']), 'top': int(win['top']), 'width': w, 'height': h, 'hwnd': win.get('hwnd')}
+
+def _enum_win32_windows():
+    if os.name != 'nt':
+        return (None, [])
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    dwm = getattr(ctypes.windll, 'dwmapi', None)
+    u32.GetForegroundWindow.restype = wintypes.HWND
+    fg = u32.GetForegroundWindow()
+    out = []
+
+    def inspect(hwnd):
+        if not hwnd or not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+            return
+        pid = wintypes.DWORD(0)
+        u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        buf = ctypes.create_unicode_buffer(64)
+        u32.GetClassNameW(hwnd, buf, 64)
+        cloaked = ctypes.c_int(0)
+        if dwm is not None:
+            try:
+                dwm.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+            except Exception:
+                pass
+        rc = wintypes.RECT()
+        pt = wintypes.POINT(0, 0)
+        if not u32.GetClientRect(hwnd, ctypes.byref(rc)) or not u32.ClientToScreen(hwnd, ctypes.byref(pt)):
+            return
+        out.append({'hwnd': int(hwnd), 'pid': int(pid.value), 'cls': buf.value, 'visible': True, 'iconic': False, 'cloaked': int(cloaked.value), 'left': int(pt.x), 'top': int(pt.y), 'width': int(rc.right - rc.left), 'height': int(rc.bottom - rc.top)})
+
+    cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd, _lp):
+        try:
+            inspect(hwnd)
+        except Exception:
+            pass
+        return True
+
+    u32.EnumWindows(cb_type(cb), 0)
+    return (int(fg) if fg else None, out)
+
+def find_game_client(own_pid, monitors, last_hwnd=None, windows=None, fg_hwnd=None):
+    if windows is None:
+        try:
+            fg_hwnd, windows = _enum_win32_windows()
+        except Exception:
+            fg_hwnd, windows = (None, [])
+    valid = {}
+    for w in windows:
+        r = _valid_client(w, own_pid)
+        if r is not None and r['hwnd'] is not None:
+            valid[r['hwnd']] = r
+    if fg_hwnd in valid:
+        return valid[fg_hwnd]
+    if last_hwnd in valid:
+        return valid[last_hwnd]
+    if valid:
+        return max(valid.values(), key=lambda r: r['width'] * r['height'])
+    m = monitors[1] if len(monitors) > 1 else monitors[0]
+    return {'left': int(m['left']), 'top': int(m['top']), 'width': int(m['width']), 'height': int(m['height']), 'hwnd': None}
+
+def has_right_empty_track(frame, box, paired_box=None):
+    x, y, w, h = box
+    H, W = frame.shape[:2]
+    r0 = x + w
+    r_max = min(W, r0 + max(8, round(0.35 * w)))
+    if r_max - r0 < 3 or h <= 0 or y < 0 or y + h > H:
+        return False
+    y0, y1 = row_slice(h)
+    a = frame[y + y0:y + y1, r0:r_max, :3].astype(np.float32)
+    luma = a[:, :, 2] * 0.299 + a[:, :, 1] * 0.587 + a[:, :, 0] * 0.114
+    col_med = np.median(luma, axis=0)
+    col_std = luma.std(axis=0)
+    dark = (col_med < 72.0) & (col_std < 14.0)
+    if dark[0]:
+        start = 0
+    elif len(dark) > 1 and dark[1]:
+        start = 1
+    else:
+        return False
+    end = start
+    while end < len(dark) and dark[end]:
+        end += 1
+    run = end - start
+    min_run = 2 if paired_box is not None and (paired_box[0] + paired_box[2]) - (x + w) >= 2 else 4
+    if run < min_run or end >= len(col_med):
+        return False
+    track_luma = float(np.median(col_med[start:end]))
+    if float(col_med[end:min(len(col_med), end + 3)].max()) - track_luma < 25.0:
+        return False
+    lx0 = max(0, x - 4)
+    if x <= lx0:
+        return False
+    la = frame[y + y0:y + y1, lx0:x, :3].astype(np.float32)
+    ll = la[:, :, 2] * 0.299 + la[:, :, 1] * 0.587 + la[:, :, 0] * 0.114
+    return float(np.median(ll, axis=0).max()) - track_luma >= 25.0
+
+def hud_bar_strips(mask, scale):
+    if cv2 is None:
+        return
+    def horizontal(mask8, op, fraction):
+        return cv2.morphologyEx(mask8, op, np.ones((1, max(3, round(scale * fraction) | 1)), np.uint8))
+    mask8 = mask.astype(np.uint8)
+    mask8 = horizontal(mask8, cv2.MORPH_OPEN, 0.022)
+    mask8 = horizontal(mask8, cv2.MORPH_CLOSE, 0.020)
+    mask8 = horizontal(mask8, cv2.MORPH_OPEN, 0.22)
+    for y in np.flatnonzero(mask8.any(axis=1)):
+        edges = np.flatnonzero(np.diff(np.pad(mask8[y], 1)))
+        for x, right in edges.reshape(-1, 2):
+            if abs((x + right) / 2 - mask.shape[1] / 2) > max(4, 0.013 * (right - x)):
+                mask8[y, x:right] = 0
+    stats = cv2.connectedComponentsWithStats(mask8, connectivity=8)[2]
+    for x, y, w, h, area in stats[1:].tolist():
+        if not (0.27 * scale < w < 1.2 * scale and 2 <= h < 0.045 * scale):
+            continue
+        if x < 2 or x + w >= mask.shape[1] - 1 or area < 0.75 * w * h:
+            continue
+        rows = mask8[y:y + h, x:x + w]
+        left = int(np.median(np.argmax(rows, axis=1)))
+        right = int(np.median(np.argmax(rows[:, ::-1], axis=1)))
+        x, w = (x + left, w - left - right)
+        if abs(x + w / 2 - mask.shape[1] / 2) > 0.025 * w:
+            continue
+        if mask[y:y + h, x:x + w].mean() >= 0.78:
+            yield (x, y, w, h)
+
+def hud_locate_bars(frame):
+    if cv2 is None or frame is None or frame.size == 0:
+        return None
+    height, width = frame.shape[:2]
+    scale = min(height, width * 9 / 16)
+    b, g, r = cv2.split(frame[:round(0.32 * height), :, :3].astype(np.int16))
+    hp = list(hud_bar_strips((r > 140) & (r - g > 48) & (r - b > 42), scale))
+    if not hp:
+        return None
+    qi = list(hud_bar_strips((b > 145) & (g > 120) & (b - r > 9) & (g - r > 0), scale))
+    pairs = []
+    for x, y, w, h in hp:
+        for u, v, t, k in qi:
+            if not 0 <= v - y - h <= max(4, 0.018 * w):
+                continue
+            tolerance = max(3, round(0.006 * w))
+            if max(abs(x - u), abs(x + w - u - t)) > tolerance:
+                continue
+            if abs(x + w / 2 - width / 2) > max(2, w * 0.005):
+                continue
+            hb, qb = ((x, y, w, h), (u, v, t, k))
+            if has_right_empty_track(frame, hb, qb) or has_right_empty_track(frame, qb, hb):
+                continue
+            pairs.append((hb, qb))
+    return pairs[0] if len(pairs) == 1 else None
+
+class BarAcquisition:
+
+    def __init__(self):
+        self.proposals = deque(maxlen=5)
+
+    def reset(self):
+        self.proposals.clear()
+
+    def observe(self, frame):
+        pair = hud_locate_bars(frame)
+        self.proposals.append(pair)
+        if len(self.proposals) < 5 or pair is None:
+            return None
+        points = np.asarray([p for p in self.proposals if p is not None])
+        center = np.median(points, axis=0)
+        agreeing = points[np.max(np.abs(points - center), axis=(1, 2)) <= 3]
+        if len(agreeing) >= 4:
+            return np.rint(np.median(agreeing, axis=0)).astype(int).tolist()
+        return None
+
+def hud_red_mask(bgr):
+    a = bgr[:, :, :3].astype(np.float32)
+    return np.clip((a[:, :, 2] - np.maximum(a[:, :, 0], a[:, :, 1]) - 20.0) / 110.0, 0.0, 1.0)
+
+def hud_diamond_pattern(d):
+    yy, xx = np.indices((d, d))
+    dist = np.abs(yy - (d - 1) / 2.0) + np.abs(xx - (d - 1) / 2.0)
+    return np.exp(-((dist - 0.433 * d) / max(0.85, d * 0.055)) ** 2).astype(np.float32)
+
+def hud_match_diamond(bgr):
+    if cv2 is None or bgr is None or bgr.size == 0:
+        return (0.0, None)
+    h, w = bgr.shape[:2]
+    if min(h, w) < 8:
+        return (0.0, None)
+    lum = cv2.cvtColor(bgr[:, :, :3], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    if float(lum.std()) < 19.0:
+        return (0.0, None)
+    d_max = min(h, w)
+    d_min = max(8, round(d_max * 0.55))
+    step = 1 if d_max - d_min <= 24 else 2
+    best = (0.0, None)
+    for d in range(d_min, d_max + 1, step):
+        pat = hud_diamond_pattern(d)
+        if float(pat.std()) < 0.01:
+            continue
+        scores = cv2.matchTemplate(lum, pat, cv2.TM_CCOEFF_NORMED)
+        _, sc, _, (i, j) = cv2.minMaxLoc(scores)
+        if sc > best[0] and float(lum[j:j + d, i:i + d].std()) >= 19.0:
+            best = (float(sc), d)
+    return best
+
+def hud_find_icon(frame, bars, red_template=None):
+    if cv2 is None or not bars:
+        return None
+    (x, y, bw, _), (_, qy, _, qh) = bars
+    cy = (y + qy + qh) / 2.0
+    cx = x - 0.035 * bw
+    l, t, w, h = hud_rect(frame, cx - 0.05 * bw, cy - 0.05 * bw, x, cy + 0.05 * bw)
+    if min(w, h) < 8:
+        return None
+    tile = frame[t:t + h, l:l + w, :3]
+    lum = cv2.cvtColor(tile, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    red = hud_red_mask(tile)
+    best = None
+    for d in range(max(8, round(0.036 * bw)), min(w, h, round(0.077 * bw)) + 1):
+        diamond = hud_diamond_pattern(d)
+        variants = [('diamond', lum, diamond, 0.40)]
+        if red_template is not None:
+            variants.append(('red', red, cv2.resize(red_template, (d, d)), 0.63))
+        for kind, channel, pattern, threshold in variants:
+            if float(pattern.std()) < 0.01:
+                continue
+            scores = cv2.matchTemplate(channel, pattern, cv2.TM_CCOEFF_NORMED)
+            _, score, _, (i, j) = cv2.minMaxLoc(scores)
+            if score < threshold or (best and score <= best[0]):
+                continue
+            if abs(l + i + d / 2.0 - cx) > 0.016 * bw or abs(t + j + d / 2.0 - cy) > 0.014 * bw:
+                continue
+            if float(channel[j:j + d, i:i + d].std()) < (19.0 if kind == 'diamond' else 0.09):
+                continue
+            best = (float(score), kind, hud_rect(frame, l + i - 2, t + j - 2, l + i + d + 2, t + j + d + 2))
+    return {'type': best[1], 'box': best[2]} if best else None
+
+def hud_find_team(frame):
+    if cv2 is None or frame is None or frame.size == 0:
+        return None
+    h, w = frame.shape[:2]
+    s = hud_scale(frame)
+    left = frame[:, :round(0.45 * w), :3]
+    white = (left.min(axis=2) > 153).astype(np.uint8)
+    kernel = np.ones((1, max(3, round(0.028 * s) | 1)), np.uint8)
+    clean = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel)
+    stats = cv2.connectedComponentsWithStats(clean)[2][1:].tolist()
+    lines = sorted(((y, x, width) for x, y, width, height, area in stats if 0.030 * s <= width <= 0.42 * s and 0.002 * s <= height <= 0.016 * s and area > 0.75 * width * height and x < 0.30 * w))
+    proposals = {}
+    for i, (top, x, _) in enumerate(lines):
+        for y, u, _ in lines[i + 1:]:
+            step = y - top
+            if not 0.028 * s <= step <= 0.093 * s or abs(u - x) > 0.008 * s:
+                continue
+            group = []
+            for row in range(10):
+                near = [p for p in lines if abs(p[1] - x) < 0.008 * s and abs(p[0] - top - row * step) < max(2, 0.14 * step)]
+                if not near:
+                    break
+                group.append(near[0])
+            if len(group) < 2:
+                continue
+            pitch = (group[-1][0] - top) / (len(group) - 1)
+            max_w = max((p[2] for p in group))
+            if not 0.7 <= max_w / pitch < 6.0:
+                continue
+            right_edge = (x + max(max_w, min(0.42 * s, 4.4 * pitch)) + 0.1 * pitch) if max_w / pitch < 2.2 else (max((p[1] + p[2] for p in group)) + 0.1 * pitch)
+            box = hud_rect(frame, x - 0.1 * pitch, top - 0.85 * pitch, right_edge, group[-1][0] + 0.2 * pitch)
+            proposals[tuple(group)] = {'box': box, 'rows': len(group), 'pitch': float(pitch), 'bar_ys': [float(p[0] - box[1]) for p in group], 'needs_ocr': len(group) < 3 or max_w / pitch < 2.2}
+    if proposals:
+        longest = max((p['rows'] for p in proposals.values()))
+        top = [p for p in proposals.values() if p['rows'] == longest]
+        return top[0] if len(top) == 1 else None
+    solo = [(y, x, width) for y, x, width in lines if 0.08 * s <= width <= 0.35 * s and 0.15 * h <= y <= 0.85 * h and x < 0.25 * w]
+    if len(solo) == 1:
+        y, x, width = solo[0]
+        pitch = width / 4.4
+        box = hud_rect(frame, x - 0.1 * pitch, y - 0.85 * pitch, x + width + 0.1 * pitch, y + 0.25 * pitch)
+        return {'box': box, 'rows': 1, 'pitch': float(pitch), 'bar_ys': [float(y - box[1])], 'needs_ocr': True}
+    return None
+
+def hud_damage_geometry(frame, words, team_count=None, excl=()):
+    s = hud_scale(frame)
+    headers, numbers, name_tokens = ([], [], [])
+    for x0, y0, x1, y1, text, conf in words:
+        if conf < 0.55:
+            continue
+        cx, cy = ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+        if excl and _in_any_rect(cx, cy, excl):
+            continue
+        key = re.sub(r'\s', '', text).casefold()
+        if any((tag in key for tag in ('totaldamage', '伤害总量', '傷害總量'))):
+            headers.append((x0, cy))
+            continue
+        if parse_damage(text) is not None:
+            numbers.append((x1, cy, x0))
+            continue
+        m = _NUM_TAIL.match(text.strip())
+        if m and parse_damage(m.group(2)) is not None and sum((c.isalpha() for c in m.group(1))) >= 2:
+            name_tokens.append((x0, cy, x1 - 1))
+            numbers.append((x1, cy, x1 - 1))
+            continue
+        if sum((ch.isalpha() for ch in text)) >= 2:
+            name_tokens.append((x0, cy, x1))
+    if len(headers) != 1:
+        return None
+    hx, hy = headers[0]
+
+    def has_left_name(row_y, num_left, pitch):
+        return any((abs(ny - row_y) <= max(6.0, 0.35 * pitch) and hx - 0.5 * pitch <= nx0 < num_left for nx0, ny, _nx1 in name_tokens))
+
+    candidates = sorted(((y, right, left) for right, y, left in numbers if 0.08 * s < right - hx < 0.39 * s and 0.02 * s < y - hy < 0.56 * s))
+    for y0, r, _l0 in candidates:
+        step = y0 - hy
+        if not 0.024 * s < step < 0.070 * s:
+            continue
+        rows = [(y, right, left) for y, right, left in candidates if abs(right - r) < 0.013 * s]
+        if len(rows) >= 3:
+            if team_count and len(rows) == team_count - 1 and len(rows) >= 4:
+                pitch = (rows[-1][0] - hy) / team_count
+                slots = [round((y - hy) / pitch) for y, _, _ in rows]
+                if slots[0] == 1 and len(set(slots)) == len(rows) and all((abs(y - hy - n * pitch) < 0.20 * pitch for n, (y, _, _) in zip(slots, rows))):
+                    return {'rows': team_count, 'geometry_only': True, 'box': hud_rect(frame, min(hx - 0.25 * pitch, r - 5.65 * pitch), hy + 0.48 * pitch, max((v for _, v, _ in rows)) + 0.32 * pitch, rows[-1][0] + 0.5 * pitch)}
+            pitch = float(np.median(np.diff([hy] + [y for y, _, _ in rows])))
+            if not 0.024 * s < pitch < 0.070 * s or abs(step - pitch) > 0.26 * pitch:
+                continue
+            if any((abs(y - hy - n * pitch) > 0.35 * pitch for n, (y, _, _) in enumerate(rows, 1))):
+                continue
+            return {'rows': len(rows), 'box': hud_rect(frame, min(hx - 0.25 * pitch, r - 5.65 * pitch), hy + 0.48 * pitch, max((v for _, v, _ in rows)) + 0.32 * pitch, rows[-1][0] + 0.5 * pitch)}
+        if len(rows) == 2:
+            pitch = float(np.median(np.diff([hy] + [y for y, _, _ in rows])))
+            if not 0.024 * s < pitch < 0.070 * s or abs(step - pitch) > 0.26 * pitch:
+                continue
+            if any((abs(y - hy - n * pitch) > 0.35 * pitch for n, (y, _, _) in enumerate(rows, 1))):
+                continue
+            if not all((has_left_name(y, left, pitch) for y, _, left in rows)):
+                continue
+            return {'rows': 2, 'box': hud_rect(frame, min(hx - 0.25 * pitch, r - 5.65 * pitch), hy + 0.48 * pitch, max((v for _, v, _ in rows)) + 0.32 * pitch, rows[-1][0] + 0.5 * pitch)}
+        if len(rows) == 1:
+            if team_count is not None and team_count != 1:
+                continue
+            pitch = step
+            if not has_left_name(rows[0][0], rows[0][2], pitch):
+                continue
+            return {'rows': 1, 'box': hud_rect(frame, min(hx - 0.25 * pitch, r - 5.65 * pitch), hy + 0.48 * pitch, rows[0][1] + 0.32 * pitch, rows[0][0] + 0.5 * pitch)}
+    if cv2 is not None and team_count and 1 <= team_count <= 10:
+        x, y, w, h = hud_rect(frame, hx + 0.115 * s, hy + 0.016 * s, hx + 0.34 * s, hy + 0.56 * s)
+        region = frame[y:y + h, x:x + w, :3]
+        if region.size == 0:
+            return None
+        mask = (region.min(axis=2) > 92).astype(np.uint8)
+        comps = cv2.connectedComponentsWithStats(mask)[2][1:].tolist()
+        markers = []
+        for i, j, gw, gh, _ in comps:
+            if not (0.007 * s <= gw <= 0.023 * s and 0.009 * s <= gh <= 0.024 * s):
+                continue
+            if excl and _in_any_rect(x + i + gw / 2.0, y + j + gh / 2.0, excl):
+                continue
+            markers.append((x + i + gw, y + j + gh / 2.0, x + i))
+        solutions = []
+        for right, last, mleft in markers:
+            pitch = (last - hy) / team_count
+            if not 0.026 * s <= pitch <= 0.062 * s or not 3.5 * pitch < right - hx < 6.6 * pitch:
+                continue
+            if not all((any((abs(rx - right) < 0.13 * pitch and abs(ry - hy - n * pitch) < 0.16 * pitch for rx, ry, _ in markers)) for n in range(1, team_count + 1))):
+                continue
+            if team_count in (1, 2):
+                if sum((1 for n in range(1, team_count + 1) if has_left_name(hy + n * pitch, mleft, pitch))) < team_count:
+                    continue
+            solutions.append(hud_rect(frame, min(hx - 0.25 * pitch, right - 5.65 * pitch), hy + 0.48 * pitch, right + 0.32 * pitch, last + 0.5 * pitch))
+        if len(solutions) == 1:
+            return {'rows': team_count, 'box': solutions[0], 'geometry_only': True}
+    return None
+
+def icon_preview_photo(arr_rgb, size=36):
+    im = Image.fromarray(np.ascontiguousarray(arr_rgb, dtype=np.uint8)).resize((size, size), Image.BILINEAR)
+    return tk.PhotoImage(data=b'P6 %d %d 255\n' % (size, size) + im.tobytes())
+
+class HudWorker(threading.Thread):
+
+    def __init__(self, get_state, out_q):
+        super().__init__(daemon=True)
+        self.get_state = get_state
+        self.out = out_q
+        self.wake_ev = threading.Event()
+        self.stop_ev = threading.Event()
+        self._reset = False
+        self.bar_acq = BarAcquisition()
+        self.icon_hist = deque(maxlen=5)
+        self.team_hist = deque(maxlen=5)
+
+    def wake(self, reset=False):
+        if reset:
+            self._reset = True
+        self.wake_ev.set()
+
+    def stop(self):
+        self.stop_ev.set()
+        self.wake_ev.set()
+
+    def _put(self, kind, data):
+        try:
+            self.out.put_nowait((kind, data))
+        except queue.Full:
+            try:
+                self.out.get_nowait()
+                self.out.put_nowait((kind, data))
+            except Exception:
+                pass
+
+    def _stable(self, hist, field, scale):
+        items = list(hist)
+        tol = max(4, 0.01 * scale)
+        for cur in reversed(items[-2:]):
+            if not cur:
+                continue
+            close = [i for i in items if i and i[field] == cur[field] and max((abs(a - b) for a, b in zip(i['box'], cur['box']))) <= tol]
+            if len(close) >= 3:
+                return cur
+        return None
+
+    def process_frame(self, frame, st):
+        ox, oy, aw, ah = trim_letterbox(frame)
+        active = frame[oy:oy + ah, ox:ox + aw]
+        s = hud_scale(active)
+        need = st['need']
+        res = (frame.shape[1], frame.shape[0])
+        excl_client = st.get('excl') or ()
+        excl_active = tuple((ex - ox, ey - oy, ew, eh) for ex, ey, ew, eh in excl_client)
+        bars_active = None
+        if ('hp' in need or 'qi' in need) and not st.get('bar_ov_overlap'):
+            locked = self.bar_acq.observe(active)
+            last_prop = self.bar_acq.proposals[-1] if self.bar_acq.proposals else None
+            if locked is not None:
+                bars_active = [tuple(locked[0]), tuple(locked[1])]
+                hb = [locked[0][0] + ox, locked[0][1] + oy, locked[0][2], locked[0][3]]
+                qb = [locked[1][0] + ox, locked[1][1] + oy, locked[1][2], locked[1][3]]
+                self._put('bars', {'hp': hb, 'qi': qb, 'hp_img': frame[hb[1]:hb[1] + hb[3], hb[0]:hb[0] + hb[2]].copy(), 'qi_img': frame[qb[1]:qb[1] + qb[3], qb[0]:qb[0] + qb[2]].copy(), 'res': res})
+            elif last_prop is not None:
+                bars_active = last_prop
+        if bars_active is None and st.get('bars'):
+            hb, qb = st['bars']
+            bars_active = ((hb[0] - ox, hb[1] - oy, hb[2], hb[3]), (qb[0] - ox, qb[1] - oy, qb[2], qb[3]))
+        if 'icon' in need and bars_active is not None:
+            ic = hud_find_icon(active, bars_active, st.get('template_red'))
+            self.icon_hist.append(ic)
+            st_ic = self._stable(self.icon_hist, 'type', s)
+            if st_ic is not None:
+                bx, by, bw, bh = st_ic['box']
+                self._put('icon', {'type': st_ic['type'], 'box': [bx + ox, by + oy, bw, bh], 'res': res})
+        if 'team_area' in need:
+            tm = hud_find_team(active)
+            self.team_hist.append(tm)
+            if tm is not None:
+                bx, by, bw, bh = tm['box']
+                box = [bx + ox, by + oy, bw, bh]
+                stable3 = self._stable(self.team_hist, 'rows', s) is not None
+                crop = frame[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].copy()
+                if crop.size:
+                    self._put('team_prop', {'box': box, 'rows': tm['rows'], 'pitch': tm['pitch'], 'bar_ys': tm['bar_ys'], 'needs_ocr': tm['needs_ocr'], 'stable3': stable3, 'crop': crop, 'scale': s, 'excl': excl_client, 'res': res})
+        if 'dmg_area' in need and st.get('ocr_ready'):
+            px, py = (max(0, aw - round(0.463 * s)), round(0.07 * s))
+            patch = active[py:min(ah, round(0.613 * s)), px:, :3].copy()
+            if patch.size:
+                self._put('dmg_patch', {'patch': patch, 'frame': active.copy(), 'ox': ox, 'oy': oy, 'px': px, 'py': py, 'scale': s, 'team_count': st.get('team_count'), 'excl': excl_active, 'res': res})
+
+    def run(self):
+        if cv2 is None:
+            return
+        sct = None
+        try:
+            sct = mss.mss()
+            while not self.stop_ev.is_set():
+                if self._reset:
+                    self._reset = False
+                    self.bar_acq.reset()
+                    self.icon_hist.clear()
+                    self.team_hist.clear()
+                st = self.get_state()
+                if not st or not st['need']:
+                    self.wake_ev.clear()
+                    if self.stop_ev.is_set():
+                        break
+                    self.wake_ev.wait()
+                    continue
+                mon = st.get('mon')
+                if not mon or mon['width'] < 320 or mon['height'] < 180:
+                    self.wake_ev.wait(0.30)
+                    self.wake_ev.clear()
+                    continue
+                try:
+                    frame = np.array(sct.grab(mon))[:, :, :3]
+                except Exception:
+                    self.wake_ev.wait(0.30)
+                    self.wake_ev.clear()
+                    continue
+                self.process_frame(frame, st)
+                self.wake_ev.wait(0.30)
+                self.wake_ev.clear()
+        except Exception:
+            log_error('hud worker')
+        finally:
+            if sct is not None:
+                try:
+                    sct.close()
+                except Exception:
+                    pass
+
 class DragText:
 
     def __init__(self, app, key):
@@ -890,14 +1482,14 @@ class DragText:
         else:
             cx, cy = (int(dx), int(dy))
         self.cx, self.cy, self.w, self.h = (cx, cy, w, h)
-        sig = (text, color, size, w, h, cx, cy)
+        m = self.app.mon
+        sig = (text, color, size, w, h, cx, cy, m['left'], m['top'])
         if sig != self.sig:
             self.cv.configure(width=w, height=h)
             self.cv.delete('all')
             for ox, oy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1), (-1, 1), (1, -1)):
                 self.cv.create_text(w // 2 + ox, h // 2 + oy, text=text, font=font, fill='black')
             self.cv.create_text(w // 2, h // 2, text=text, font=font, fill=color)
-            m = self.app.mon
             self.win.geometry(f"{w}x{h}+{m['left'] + cx - w // 2}+{m['top'] + cy - h // 2}")
             self.sig = sig
         if not self.shown:
@@ -924,11 +1516,37 @@ class DragText:
         self.sig = None
 
 class App:
+    template_base = None
+    template_red = None
+    template_pil = None
+    diamond_encounters = 0
+    diamond_confirmed = False
+    diamond_in_enc = False
+    diamond_miss_since = None
+    last_game_hwnd = None
+    last_client_check = 0.0
+    hud_worker = None
+    hud_q = None
+    hud_state = None
+    hud_team_ocr = None
+    hud_dmg_ocr = None
+    hud_team_count = None
+    hud_team_job_t = 0.0
+    hud_dmg_job_t = 0.0
+    hud_reval = None
+    icon_prev_exp = None
+    icon_prev_live = None
 
     def __init__(self):
         self.cfg = load_config()
         self.sct = mss.mss()
-        self.mon = self.sct.monitors[1]
+        client = find_game_client(os.getpid(), self.sct.monitors)
+        self.mon = {'left': client['left'], 'top': client['top'], 'width': client['width'], 'height': client['height']}
+        self.last_game_hwnd = client.get('hwnd')
+        self.diamond_confirmed = bool(self.cfg.get('diamond_confirmed', False))
+        self.diamond_encounters = int(self.cfg.get('diamond_encounters', 0))
+        self.hud_q = queue.Queue(maxsize=16)
+        self.hud_reval = set()
         self.frame_no = 0
         self.prev_imgs = {}
         self.hist = {}
@@ -1004,7 +1622,7 @@ class App:
         self.root.attributes('-topmost', True)
         self.root.configure(bg=GOLD)
         self.root.geometry('+40+40')
-        self.status = tk.StringVar(value='Mark the HP and Qi bars.')
+        self.status = tk.StringVar(value='Waiting for clear boss bars' if self.cfg.get('auto_hud', True) else 'Mark the HP and Qi bars.')
         self.show = tk.BooleanVar(value=True)
         outer = tk.Frame(self.root, bg=BG)
         outer.pack(padx=1, pady=1)
@@ -1034,6 +1652,9 @@ class App:
         left.grid(row=0, column=0, sticky='n')
         right = tk.Frame(body, bg=BG)
         right.grid(row=0, column=1, sticky='n', padx=(12, 0))
+        self.auto_hud = tk.BooleanVar(value=bool(self.cfg.get('auto_hud', True)))
+        self.chk(left, 'Auto-detect HUD', self.auto_hud, self.on_auto_hud_toggle)
+        self.btn(left, 'Re-detect HUD', self.redetect_hud)
         self.btn(left, 'Mark HP bar', lambda: self.mark('hp'))
         self.btn(left, 'Mark Qi bar', lambda: self.mark('qi'))
         self.btn(left, 'Recalibrate colours', self.recalibrate)
@@ -1088,6 +1709,19 @@ class App:
         tk.Label(tf, textvariable=self.timer_var, bg=BG, fg=GOLD, font=('Consolas', 20, 'bold')).pack(pady=(4, 0))
         self.icon_var = tk.StringVar(value='')
         tk.Label(tf, textvariable=self.icon_var, bg=BG, fg=TEXT, font=('Segoe UI', 9)).pack()
+        ip = tk.Frame(tf, bg=BG)
+        ip.pack(pady=(2, 2))
+        blank = icon_preview_photo(np.full((36, 36, 3), 22, dtype=np.uint8), 36)
+        self.prev_imgs['icon_exp'] = blank
+        self.prev_imgs['icon_live'] = blank
+        for side_lbl, attr in (('Expected', 'icon_prev_exp'), ('Live', 'icon_prev_live')):
+            col = tk.Frame(ip, bg=BG)
+            col.pack(side='left', padx=6)
+            tk.Label(col, text=side_lbl, bg=BG, fg=GOLD_DIM, font=('Segoe UI', 8)).pack()
+            lbl = tk.Label(col, image=blank, bg=PANEL, width=36, height=36)
+            lbl.pack()
+            setattr(self, attr, lbl)
+        self.update_icon_preview()
         dp = tk.Frame(body, bg=BG, highlightthickness=1, highlightbackground=GOLD_DIM)
         dp.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(8, 0))
         dhead = tk.Label(dp, text='', bg=BG, fg=GOLD, font=('Segoe UI', 9, 'bold'), cursor='hand2', anchor='w', padx=8, pady=3)
@@ -1162,6 +1796,15 @@ class App:
         self.root.bind('<Map>', self.on_map)
         self.root.protocol('WM_DELETE_WINDOW', self.quit)
         self.root.after(400, self.taskbar_button)
+        self.restore_auto_profile(self.mon['width'], self.mon['height'])
+        if isinstance(self.cfg.get('hp'), dict):
+            self.ensure_icon_templates(round(0.055 * self.cfg['hp']['w']))
+        if isinstance(self.cfg.get('icon'), dict):
+            self.ensure_icon_templates(max(self.cfg['icon']['w'], self.cfg['icon']['h']) - 4)
+        self.hud_update_state()
+        if cv2 is not None:
+            self.hud_worker = HudWorker(lambda: self.hud_state, self.hud_q)
+            self.hud_worker.start()
         self.tick()
         self.hk_poll()
 
@@ -1352,12 +1995,15 @@ class App:
         self.touch()
 
     def touch(self):
+        root = getattr(self, 'root', None)
+        if root is None:
+            return
         if self.save_job is not None:
             try:
-                self.root.after_cancel(self.save_job)
+                root.after_cancel(self.save_job)
             except Exception:
                 pass
-        self.save_job = self.root.after(300, lambda: save_config(self.cfg))
+        self.save_job = root.after(300, lambda: save_config(self.cfg))
 
     def quit(self):
         recs = {}
@@ -1377,6 +2023,11 @@ class App:
             self.pending_recs.pop(rec['id'], None)
             self.write_fight(rec, rec['final'] if rec['final'] is not None else max(now - rec['t0'], 0.1), now)
         save_config(self.cfg)
+        if self.hud_worker is not None:
+            try:
+                self.hud_worker.stop()
+            except Exception:
+                pass
         if self.ocr is not None:
             try:
                 self.ocr.jobs.put_nowait(None)
@@ -1391,15 +2042,415 @@ class App:
 
     def load_templates(self):
         self.templates = []
+        self.template_base = None
+        self.template_red = None
+        self.template_pil = None
         for path in (TEMPLATE_USER, TEMPLATE_BUNDLED):
             if os.path.exists(path):
                 try:
-                    t = make_templates(Image.open(path))
+                    pil = Image.open(path).convert('RGBA')
+                    base = icon_map(pil)
+                    t = make_templates(pil)
                 except Exception:
+                    pil = base = None
                     t = []
-                if t:
+                if t and base is not None:
                     self.templates = t
+                    self.template_base = base
+                    self.template_pil = pil
+                    bg = Image.new('RGBA', pil.size, (0, 0, 0, 255))
+                    bgr = np.asarray(Image.alpha_composite(bg, pil).convert('RGB'))[:, :, ::-1]
+                    self.template_red = hud_red_mask(bgr)
+                    self.update_icon_preview()
                     return
+
+    def ensure_icon_templates(self, target_d):
+        base = self.template_base
+        if base is None or not target_d or target_d <= 0:
+            return
+        s_est = float(target_d) / max(base.shape) * 0.83
+        lo = max(0.3, round(s_est * 0.7, 1))
+        hi = min(5.5, round(s_est * 1.35, 1))
+        have = {round(float(s), 2) for s, _, _ in self.templates}
+        img = Image.fromarray((base * 255).astype(np.uint8))
+        cur = lo
+        while cur <= hi + 1e-06:
+            s = round(cur, 1)
+            if s not in have:
+                w, h = (max(6, int(img.width * s)), max(6, int(img.height * s)))
+                t = np.asarray(img.resize((w, h), Image.LANCZOS), dtype=np.float32) / 255.0
+                if t.sum() >= 8:
+                    tz = t - t.mean()
+                    norm = float(np.sqrt((tz ** 2).sum()))
+                    if norm > 0.001:
+                        self.templates.append((s, tz, norm))
+                        have.add(s)
+            cur = round(cur + 0.1, 2)
+
+    def update_icon_preview(self, raw_img=None, kind=None):
+        if self.icon_prev_exp is not None:
+            if kind is None:
+                r = self.cfg.get('icon')
+                kind = r.get('kind') if isinstance(r, dict) else None
+            try:
+                if kind == 'diamond':
+                    pat = hud_diamond_pattern(36)
+                    v = np.clip(22 + pat * 225, 0, 255).astype(np.uint8)
+                    rgb = np.stack((v, v, v), axis=2)
+                    ph = icon_preview_photo(rgb, 36)
+                elif self.template_pil is not None:
+                    bg = Image.new('RGBA', self.template_pil.size, (22, 22, 22, 255))
+                    rgb = np.asarray(Image.alpha_composite(bg, self.template_pil).convert('RGB'))
+                    ph = icon_preview_photo(rgb, 36)
+                else:
+                    ph = None
+                if ph is not None:
+                    self.prev_imgs['icon_exp'] = ph
+                    self.icon_prev_exp.configure(image=ph, width=36, height=36)
+            except Exception:
+                pass
+        if raw_img is not None and self.icon_prev_live is not None:
+            try:
+                rgb = np.ascontiguousarray(raw_img[:, :, :3][:, :, ::-1])
+                ph = icon_preview_photo(rgb, 36)
+                self.prev_imgs['icon_live'] = ph
+                self.icon_prev_live.configure(image=ph, width=36, height=36)
+            except Exception:
+                pass
+
+    def save_auto_profile(self):
+        m = self.mon
+        if not m:
+            return
+        res = f"{m['width']}x{m['height']}"
+        profs = self.cfg.setdefault('auto_profiles', {})
+        prof = dict(profs.get(res) or {})
+        for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
+            r = self.cfg.get(k)
+            if isinstance(r, dict) and r.get('source') == 'auto':
+                prof[k] = dict(r)
+        if self.diamond_confirmed:
+            prof['diamond_confirmed'] = True
+            prof['diamond_encounters'] = max(2, self.diamond_encounters)
+        profs[res] = prof
+
+    def restore_auto_profile(self, w, h, clear_missing=False):
+        if not self.cfg.get('auto_hud', True):
+            return
+        prof = (self.cfg.get('auto_profiles') or {}).get(f'{w}x{h}')
+        if self.hud_reval is None:
+            self.hud_reval = set()
+        for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
+            cur = self.cfg.get(k)
+            if isinstance(cur, dict) and cur.get('source') == 'manual':
+                continue
+            if isinstance(prof, dict) and isinstance(prof.get(k), dict):
+                self.cfg[k] = dict(prof[k], source='auto')
+                if k in ('hp', 'qi'):
+                    self.hud_reval.add(k)
+            elif clear_missing:
+                self.cfg[k] = None
+        if isinstance(prof, dict) and prof.get('diamond_confirmed'):
+            self.diamond_confirmed = True
+            self.diamond_encounters = max(2, int(prof.get('diamond_encounters', 2)))
+        if isinstance(self.cfg.get('hp'), dict):
+            self.ensure_icon_templates(round(0.055 * self.cfg['hp']['w']))
+        if isinstance(self.cfg.get('icon'), dict):
+            self.ensure_icon_templates(max(self.cfg['icon']['w'], self.cfg['icon']['h']) - 4)
+        self.update_icon_preview()
+
+    def set_client_rect(self, rect):
+        if not rect:
+            return False
+        old = self.mon
+        same = (old and old.get('left') == rect['left'] and old.get('top') == rect['top']
+                and old.get('width') == rect['width'] and old.get('height') == rect['height'])
+        size_changed = old is None or old.get('width') != rect['width'] or old.get('height') != rect['height']
+        self.mon = {'left': int(rect['left']), 'top': int(rect['top']), 'width': int(rect['width']), 'height': int(rect['height'])}
+        if rect.get('hwnd') is not None:
+            self.last_game_hwnd = rect['hwnd']
+        if same:
+            return False
+        m = self.mon
+        ov = getattr(self, 'ov', None)
+        if ov is not None:
+            try:
+                ov.geometry(f"{m['width']}x{m['height']}+{m['left']}+{m['top']}")
+            except Exception:
+                pass
+        tbox = getattr(self, 'tbox', None)
+        if tbox is not None and hasattr(tbox, 'geometry'):
+            pos = self.cfg.get('team_box_pos')
+            if pos:
+                cx = min(max(int(pos[0]), m['left']), m['left'] + m['width'] - 60)
+                cy = min(max(int(pos[1]), m['top']), m['top'] + m['height'] - 40)
+            else:
+                cx, cy = (max(m['width'] - 260, 0) + m['left'], 220 + m['top'])
+            try:
+                tbox.geometry(f'+{cx}+{cy}')
+            except Exception:
+                pass
+        if size_changed:
+            self.hud_team_ocr = None
+            self.hud_dmg_ocr = None
+            self.restore_auto_profile(m['width'], m['height'], clear_missing=True)
+            self.hud_update_state()
+            if self.hud_worker is not None:
+                self.hud_worker.wake(reset=True)
+        return True
+
+    def on_auto_hud_toggle(self):
+        on = bool(self.auto_hud.get())
+        self.setv('auto_hud', on)
+        self.hud_update_state()
+        if on and self.hud_worker is not None:
+            self.hud_worker.wake(reset=True)
+
+    def redetect_hud(self):
+        if not self.cfg.get('auto_hud', True):
+            self.cfg['auto_hud'] = True
+            if hasattr(self, 'auto_hud'):
+                self.auto_hud.set(True)
+        res = f"{self.mon['width']}x{self.mon['height']}" if self.mon else None
+        prof = (self.cfg.get('auto_profiles') or {}).get(res)
+        for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
+            r = self.cfg.get(k)
+            if isinstance(r, dict) and r.get('source') == 'manual':
+                continue
+            self.cfg[k] = None
+            if isinstance(prof, dict):
+                prof.pop(k, None)
+        self.hud_team_ocr = None
+        self.hud_dmg_ocr = None
+        self.hud_team_count = None
+        if self.hud_reval is not None:
+            self.hud_reval.clear()
+        self.team_slots = []
+        self.last_team_job = 0.0
+        self.touch()
+        self.hud_update_state()
+        if self.hud_worker is not None:
+            self.hud_worker.wake(reset=True)
+        self.set_status('Waiting for clear boss bars')
+
+    def overlay_rects(self):
+        m = self.mon
+        if not m:
+            return ()
+        out = []
+        for win, active in ((getattr(self, 'root', None), not getattr(self, 'minimized', False)),
+                            (getattr(self, 'tbox', None), bool(getattr(self, 'tbox_shown', False)))):
+            if win is None or not active:
+                continue
+            try:
+                if hasattr(win, 'state') and win.state() != 'normal':
+                    continue
+                wx, wy = (win.winfo_x() - m['left'], win.winfo_y() - m['top'])
+                ww, wh = (win.winfo_width(), win.winfo_height())
+                if ww > 1 and wh > 1:
+                    out.append((wx, wy, ww, wh))
+            except Exception:
+                pass
+        return tuple(out)
+
+    def hud_need(self):
+        if not self.cfg.get('auto_hud', True):
+            return set()
+        need = set()
+        reval = self.hud_reval or set()
+
+        def unlocked(k):
+            r = self.cfg.get(k)
+            if isinstance(r, dict) and r.get('source') == 'manual':
+                return False
+            return r is None or k in reval
+
+        if unlocked('hp') or unlocked('qi'):
+            need.update(('hp', 'qi'))
+        if self.cfg.get('timer_on') and unlocked('icon'):
+            need.add('icon')
+        if self.cfg.get('dps_on') and unlocked('team_area'):
+            need.add('team_area')
+        if (self.cfg.get('dps_on') or self.cfg.get('team_box_on')) and unlocked('dmg_area'):
+            need.add('dmg_area')
+        return need
+
+    def hud_update_state(self):
+        need = self.hud_need()
+        hp, qi = (self.cfg.get('hp'), self.cfg.get('qi'))
+        bars = ((hp['x'], hp['y'], hp['w'], hp['h']), (qi['x'], qi['y'], qi['w'], qi['h'])) if isinstance(hp, dict) and isinstance(qi, dict) else None
+        bar_ov = False
+        if bars and (self.hud_reval and ('hp' in self.hud_reval or 'qi' in self.hud_reval)):
+            for k, b in (('hp', bars[0]), ('qi', bars[1])):
+                dt = (getattr(self, 'dtext', None) or {}).get(k)
+                if dt is not None and getattr(dt, 'shown', False):
+                    dr = (dt.cx - dt.w // 2, dt.cy - dt.h // 2, dt.w, dt.h)
+                    if _rects_overlap(dr, b):
+                        bar_ov = True
+        self.hud_state = {
+            'need': need,
+            'mon': dict(self.mon) if self.mon else None,
+            'bars': bars,
+            'template_red': self.template_red,
+            'ocr_ready': bool(self.ocr is not None and self.ocr.ready),
+            'team_count': self.hud_team_count or (len(self.team_slots) or None),
+            'excl': self.overlay_rects(),
+            'bar_ov_overlap': bar_ov,
+        }
+        if need and self.hud_worker is not None:
+            self.hud_worker.wake()
+
+    def apply_auto_bars(self, data):
+        if not self.cfg.get('auto_hud', True):
+            return False
+        if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
+            return False
+        hb, qb = (data['hp'], data['qi'])
+        h_img, q_img = (data['hp_img'], data['qi_img'])
+        cals = {}
+        for k, box, img in (('hp', hb, h_img), ('qi', qb, q_img)):
+            cur = self.cfg.get(k)
+            if isinstance(cur, dict) and cur.get('source') == 'manual':
+                continue
+            if img is None or img.size == 0 or box[2] < 8:
+                return False
+            cal = calibrate(img)
+            _raw, kv, purity = measure(cut_band(img, cal), cal, 1.0)
+            if purity < 0.85 or kv < box[2] - 1:
+                return False
+            cals[k] = {'x': int(box[0]), 'y': int(box[1]), 'w': int(box[2]), 'h': int(box[3]), 'source': 'auto', **cal}
+        if not cals:
+            return False
+        for k, r in cals.items():
+            self.cfg[k] = r
+            if self.hud_reval is not None:
+                self.hud_reval.discard(k)
+        self.ensure_icon_templates(round(0.055 * hb[2]))
+        self.save_auto_profile()
+        self.touch()
+        self.hud_update_state()
+        return True
+
+    def apply_auto_icon(self, data):
+        if not self.cfg.get('auto_hud', True):
+            return False
+        if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
+            return False
+        cur = self.cfg.get('icon')
+        if isinstance(cur, dict) and cur.get('source') == 'manual':
+            return False
+        bx, by, bw, bh = data['box']
+        self.cfg['icon'] = {'x': int(bx), 'y': int(by), 'w': int(bw), 'h': int(bh), 'source': 'auto', 'kind': data['type']}
+        self.icon_scale = None
+        self.ensure_icon_templates(max(bw, bh) - 4)
+        self.update_icon_preview(kind=data['type'])
+        self.save_auto_profile()
+        self.touch()
+        self.hud_update_state()
+        return True
+
+    def on_hud_team(self, lines, ts, meta):
+        if not self.cfg.get('auto_hud', True) or not isinstance(meta, dict):
+            return
+        if meta.get('res') and self.mon and tuple(meta['res']) != (self.mon['width'], self.mon['height']):
+            return
+        cur = self.cfg.get('team_area')
+        if isinstance(cur, dict) and cur.get('source') == 'manual':
+            return
+        box, bar_ys, pitch, rows = (meta['box'], meta['bar_ys'], float(meta['pitch']), int(meta['rows']))
+        excl = meta.get('excl') or ()
+        if excl:
+            lines = [ln for ln in lines if not _in_any_rect(box[0] + (ln['x0'] + ln['x1']) / 2.0, box[1] + (ln['y0'] + ln['y1']) / 2.0, excl)]
+        parsed = parse_team_rows(lines)
+        if not parsed or not all((any((by - 0.95 * pitch <= r['yc'] <= by - 0.10 * pitch for r in parsed)) for by in bar_ys)):
+            return
+        keys = [r['key'] for r in parsed]
+        tol = max(4, 0.01 * float(meta.get('scale', 1080)))
+        prev = self.hud_team_ocr
+        if prev is not None and prev['rows'] == rows and max((abs(a - b) for a, b in zip(prev['box'], box))) <= tol and any((name_score(k, False, name_variants(pk)) >= 0.75 for k in keys for pk in prev['keys'])):
+            if ts - prev['ts'] < 1.0:
+                return
+            self.cfg['team_area'] = {'x': int(box[0]), 'y': int(box[1]), 'w': int(box[2]), 'h': int(box[3]), 'source': 'auto'}
+            self.hud_team_count = rows
+            self.hud_team_ocr = None
+            self.team_slots = []
+            self.last_team_job = 0.0
+            self.save_auto_profile()
+            self.touch()
+            self.hud_update_state()
+        else:
+            self.hud_team_ocr = {'ts': ts, 'box': list(box), 'rows': rows, 'keys': keys}
+
+    def on_hud_dmg(self, lines, ts, meta):
+        if not self.cfg.get('auto_hud', True) or not isinstance(meta, dict):
+            return
+        if meta.get('res') and self.mon and tuple(meta['res']) != (self.mon['width'], self.mon['height']):
+            return
+        cur = self.cfg.get('dmg_area')
+        if isinstance(cur, dict) and cur.get('source') == 'manual':
+            return
+        px, py = (meta.get('px', 0), meta.get('py', 0))
+        words = [(ln['x0'] + px, ln['y0'] + py, ln['x1'] + px, ln['y1'] + py, ln['text'], ln['conf']) for ln in lines]
+        prop = hud_damage_geometry(meta['frame'], words, meta.get('team_count'), meta.get('excl') or ())
+        if prop is None:
+            return
+        ox, oy = (meta.get('ox', 0), meta.get('oy', 0))
+        bx, by, bw, bh = prop['box']
+        box = [int(bx + ox), int(by + oy), int(bw), int(bh)]
+        tol = max(4, 0.01 * float(meta.get('scale', 1080)))
+        prev = self.hud_dmg_ocr
+        if prev is not None and max((abs(a - b) for a, b in zip(prev['box'], box))) <= tol:
+            self.cfg['dmg_area'] = {'x': box[0], 'y': box[1], 'w': box[2], 'h': box[3], 'source': 'auto'}
+            self.hud_dmg_ocr = None
+            self.save_auto_profile()
+            self.touch()
+            self.hud_update_state()
+        else:
+            self.hud_dmg_ocr = {'ts': ts, 'box': box, 'geometry_only': bool(prop.get('geometry_only'))}
+
+    def hud_drain(self, now):
+        q = self.hud_q
+        if q is None:
+            return
+        running = self.tstate == 'run'
+        reading = running or (self.tstate == 'done' and self.rec is not None and not self.rec['finalized'] and self.rec['read_until'] is not None and now <= self.rec['read_until'])
+        dmg_due = bool(reading and self.rec is not None and self.cfg.get('dmg_area') and now - self.last_dmg_job >= OCR_DMG_EVERY)
+        w = self.ocr
+        ocr_free = bool(w is not None and w.ready and w.jobs.qsize() < 2 and not dmg_due)
+        while True:
+            try:
+                kind, data = q.get_nowait()
+            except queue.Empty:
+                break
+            if kind == 'bars':
+                self.apply_auto_bars(data)
+            elif kind == 'icon':
+                self.apply_auto_icon(data)
+            elif kind == 'team_prop':
+                cur = self.cfg.get('team_area')
+                if cur is not None:
+                    continue
+                if w is not None and w.ready:
+                    if ocr_free and now - self.hud_team_job_t >= 1.0:
+                        meta = {k: data[k] for k in ('box', 'bar_ys', 'pitch', 'rows', 'scale', 'excl', 'res')}
+                        if w.submit('hud_team', data['crop'], now, meta):
+                            self.hud_team_job_t = now
+                            ocr_free = w.jobs.qsize() < 2
+                elif not data.get('needs_ocr') and data.get('stable3'):
+                    bx, by, bw, bh = data['box']
+                    self.cfg['team_area'] = {'x': int(bx), 'y': int(by), 'w': int(bw), 'h': int(bh), 'source': 'auto'}
+                    self.hud_team_count = int(data['rows'])
+                    self.save_auto_profile()
+                    self.touch()
+                    self.hud_update_state()
+            elif kind == 'dmg_patch':
+                if self.cfg.get('dmg_area') is not None:
+                    continue
+                if ocr_free and now - self.hud_dmg_job_t >= 1.0:
+                    meta = {k: data[k] for k in ('frame', 'ox', 'oy', 'px', 'py', 'scale', 'team_count', 'excl', 'res')}
+                    if w.submit('hud_dmg', data['patch'], now, meta):
+                        self.hud_dmg_job_t = now
+                        ocr_free = w.jobs.qsize() < 2
 
     def grab(self, r):
         box = {'left': self.mon['left'] + r['x'], 'top': self.mon['top'] + r['y'], 'width': r['w'], 'height': r['h']}
@@ -1509,32 +2560,65 @@ class App:
         self.setv('timer_on', bool(self.timer_on.get()))
         self.reset_timer()
         self.need_absent = False
+        self.hud_update_state()
 
     def scan_icon(self, now):
         r = self.cfg.get('icon')
         if not r:
-            self.icon_var.set('Mark the icon area')
+            self.icon_var.set('Looking for boss icon' if self.cfg.get('auto_hud', True) else 'Mark the icon area')
             return
-        if not self.templates:
+        if not self.templates and r.get('kind') != 'diamond':
             self.icon_var.set('Icon not available')
             return
         raw_img = self.grab(r)
-        g = redness(raw_img)
+        if self.frame_no % 4 == 0:
+            self.update_icon_preview(raw_img, r.get('kind'))
         if not self.name_buf or now - self.name_buf[-1][0] >= 0.08:
             self.name_buf.append((now, luma_img(raw_img)))
             while self.name_buf and now - self.name_buf[0][0] > NAME_BUF:
                 self.name_buf.pop(0)
         thr = self.cfg['match_thr']
-        scales = None
-        if self.icon_scale is not None:
-            scales = {round(self.icon_scale + d, 2) for d in (-0.1, 0.0, 0.1)}
-        score, sc = best_match(g, self.templates, scales)
-        if score < thr and scales is not None:
-            score, sc = best_match(g, self.templates)
-        self.icon_matched = score >= thr
+        score, sc = (-1.0, None)
+        if self.templates:
+            g = redness(raw_img)
+            scales = {round(self.icon_scale + d, 2) for d in (-0.1, 0.0, 0.1)} if self.icon_scale is not None else None
+            score, sc = best_match(g, self.templates, scales)
+            if score < thr and scales is not None:
+                score, sc = best_match(g, self.templates)
+        red_hit = score >= thr
+        diamond_hit = False
+        diamond_trigger = False
+        if not red_hit and (r.get('kind') == 'diamond' or self.cfg.get('auto_hud', True)):
+            d_sc, _ = hud_match_diamond(raw_img)
+            diamond_hit = d_sc >= 0.40
+            if diamond_hit:
+                self.diamond_miss_since = None
+                if self.diamond_confirmed:
+                    diamond_trigger = True
+                elif self.bar_state in ('fill', 'empty'):
+                    if not self.diamond_in_enc:
+                        if self.diamond_encounters < 1:
+                            self.diamond_in_enc = True
+                            self.diamond_encounters = 1
+                        else:
+                            self.diamond_in_enc = True
+                            self.diamond_encounters = 2
+                            self.diamond_confirmed = True
+                            self.cfg['diamond_confirmed'] = True
+                            self.cfg['diamond_encounters'] = 2
+                            self.save_auto_profile()
+                            self.touch()
+                            diamond_trigger = True
+            elif self.diamond_in_enc:
+                if self.diamond_miss_since is None:
+                    self.diamond_miss_since = now
+                bar_gone = self.bar_state == 'gone' and self.gone_since is not None and now - self.gone_since >= STOP_CONFIRM
+                if bar_gone and now - self.diamond_miss_since >= STOP_CONFIRM:
+                    self.diamond_in_enc = False
+        self.icon_matched = red_hit or diamond_trigger
         by_name = not self.icon_matched and self.name_ok(now)
         if self.icon_matched or by_name:
-            if self.icon_matched:
+            if red_hit:
                 self.icon_scale = sc
             self.icon_hits += 1
             if self.icon_hits == 1:
@@ -1544,16 +2628,19 @@ class App:
             self.icon_gone_since = None
             self.icon_last = now
             if by_name:
-                self.icon_var.set(f'Found by name: {self.name_text[:18]} (icon match {score:.2f})')
+                self.icon_var.set(f'Found by name: {self.name_text[:18]}')
             else:
-                self.icon_var.set(f'Icon found (match {score:.2f})')
+                self.icon_var.set('Boss icon found')
         else:
             self.icon_hits = 0
             if self.icon_gone_since is None:
                 self.icon_gone_since = now
             elif self.need_absent and now - self.icon_gone_since >= 1.0:
                 self.need_absent = False
-            self.icon_var.set(f'Icon not found (match {score:.2f}, needs {thr:.2f})')
+            if diamond_hit and not self.diamond_confirmed and self.diamond_encounters == 1:
+                self.icon_var.set('Confirming boss icon (1/2)')
+            else:
+                self.icon_var.set('Looking for boss icon')
 
     def name_ok(self, now):
         if now - self.name_t > NAME_HOLD:
@@ -1591,7 +2678,11 @@ class App:
                             if self.name_onset is None:
                                 self.name_onset = ts
                         break
-            else:
+            elif kind == 'hud_dmg':
+                self.on_hud_dmg(lines, ts, fid)
+            elif kind == 'hud_team':
+                self.on_hud_team(lines, ts, fid)
+            elif kind == 'dmg':
                 if fid is not None:
                     target = self.find_rec(fid)
                     if target is not None:
@@ -1631,7 +2722,7 @@ class App:
                 self.same['icon'] = (img, now, False)
 
     def icon_ready(self):
-        return bool(self.cfg.get('icon')) and bool(self.templates)
+        return bool(self.cfg.get('icon')) and (bool(self.templates) or self.diamond_confirmed)
 
     def finish_timer(self, end, now=None):
         now = time.perf_counter() if now is None else now
@@ -1723,6 +2814,7 @@ class App:
         self.setv('dps_on', bool(self.dps_on.get()))
         self.setv('team_box_on', bool(self.team_box_on.get()))
         self.last_team_job = 0.0
+        self.hud_update_state()
 
     def build_team_box(self):
         m = self.mon
@@ -2174,9 +3266,9 @@ class App:
         elif not self.cfg.get('timer_on'):
             msg = 'Turn on the timer to calculate DPS'
         elif not self.cfg.get('dmg_area'):
-            msg = 'Mark the damage panel area'
+            msg = 'Open Total Damage to enable DPS' if self.cfg.get('auto_hud', True) else 'Mark the damage panel area'
         elif self.cfg.get('dps_on') and (not self.cfg.get('team_area')):
-            msg = 'Mark the team list area'
+            msg = 'Looking for team list' if self.cfg.get('auto_hud', True) else 'Mark the team list area'
         else:
             msg = self.dps_info
         if msg != self.dps_msg.get():
@@ -2273,26 +3365,34 @@ class App:
             x0, x1 = sorted((st['x'], e.x))
             y0, y1 = sorted((st['y'], e.y))
             finish()
-            if x1 - x0 < 10 or y1 - y0 < 2:
-                self.status.set('Area too small.')
-                return
-            r = {'x': x0, 'y': y0, 'w': x1 - x0, 'h': y1 - y0}
-            if key in ('hp', 'qi'):
-                r.update(calibrate(self.grab(r)))
-            elif key == 'icon':
-                self.icon_scale = None
-            elif key == 'team_area':
-                self.team_slots = []
-                self.last_team_job = 0.0
-            self.cfg[key] = r
-            self.touch()
-            label = {'icon': 'Icon', 'team_area': 'Team list', 'dmg_area': 'Damage panel'}.get(key, key.upper())
-            self.status.set(f'{label} area saved.')
+            self.save_manual_region(key, x0, y0, x1, y1)
         c.bind('<ButtonPress-1>', down)
         c.bind('<B1-Motion>', move)
         c.bind('<ButtonRelease-1>', up)
         win.bind('<Escape>', lambda e: finish())
         win.focus_force()
+
+    def save_manual_region(self, key, x0, y0, x1, y1):
+        if x1 - x0 < 10 or y1 - y0 < 2:
+            self.status.set('Area too small.')
+            return False
+        r = {'x': int(x0), 'y': int(y0), 'w': int(x1 - x0), 'h': int(y1 - y0), 'source': 'manual'}
+        if key in ('hp', 'qi'):
+            r.update(calibrate(self.grab(r)))
+            if self.hud_reval is not None:
+                self.hud_reval.discard(key)
+        elif key == 'icon':
+            self.icon_scale = None
+            self.ensure_icon_templates(min(r['w'], r['h']))
+        elif key == 'team_area':
+            self.team_slots = []
+            self.last_team_job = 0.0
+        self.cfg[key] = r
+        self.touch()
+        self.hud_update_state()
+        label = {'icon': 'Icon', 'team_area': 'Team list', 'dmg_area': 'Damage panel'}.get(key, key.upper())
+        self.status.set(f'{label} area saved.')
+        return True
 
     def draw_at(self, cx, cy, text, color, size, anchor='center'):
         font = ('Segoe UI', size, 'bold')
@@ -2376,6 +3476,16 @@ class App:
         self.canvas.delete('all')
         if self.poll_tray():
             return True
+        if getattr(self, 'sct', None) is not None and getattr(self, 'ov', None) is not None and now - self.last_client_check >= 1.0:
+            self.last_client_check = now
+            try:
+                self.set_client_rect(find_game_client(os.getpid(), self.sct.monitors, self.last_game_hwnd))
+            except Exception:
+                pass
+        try:
+            self.hud_drain(now)
+        except Exception:
+            log_error('hud drain')
         try:
             self.probe_qi()
             has_hp = self.update_hp(now)
@@ -2425,11 +3535,18 @@ class App:
         except Exception:
             log_error('dps')
             self.dps_msg.set('DPS error (see gujaboss_error.log)')
+        if self.hud_reval and self.bar_state == 'fill' and has_hp:
+            self.hud_reval.discard('hp')
+            self.hud_reval.discard('qi')
+        if self.hud_worker is not None and self.frame_no % 6 == 0:
+            self.hud_update_state()
         if (self.rec and self.rec['pending_save']) or any(r['pending_save'] for r in self.pending_recs.values()):
             self.status.set('Finalizing damage…')
         elif parts and now >= self.status_until:
             note = {'shield': '  (shield phase)', 'gone': '  (bar not visible)'}.get(self.bar_state, '') if has_hp else ''
             self.status.set('  |  '.join(parts) + note)
+        elif not has_hp and not parts and now >= self.status_until and self.cfg.get('auto_hud', True):
+            self.status.set('Waiting for clear boss bars')
         return False
 
     def run(self):
