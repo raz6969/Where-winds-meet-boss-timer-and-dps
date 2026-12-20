@@ -6,6 +6,7 @@ import difflib
 import queue
 import re
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -95,42 +96,64 @@ PANEL = '#161616'
 GOLD = '#d4af37'
 GOLD_DIM = '#7a6522'
 TEXT = '#e8d9a8'
-DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'capture_target': None, 'manual_backup': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
+DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'capture_target': None, 'manual_backup': {}, 'layout_pos': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
 
 def load_config():
     cfg = dict(DEFAULT)
     cfg['auto_profiles'] = {}
     cfg['manual_backup'] = {}
+    cfg['layout_pos'] = {}
     loaded = None
     for path in (CONFIG, LEGACY_CONFIG):
         try:
             with open(path, 'r', encoding='utf-8') as f:
-                loaded = json.load(f)
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                continue
+            loaded = raw
             cfg.update(loaded)
             break
         except Exception:
             continue
-    if not isinstance(cfg.get('manual_backup'), dict):
-        cfg['manual_backup'] = {}
+    for k, dv in DEFAULT.items():
+        v = cfg.get(k)
+        if isinstance(dv, bool):
+            cfg[k] = bool(v) if isinstance(v, (bool, int)) else dv
+        elif isinstance(dv, int):
+            cfg[k] = v if isinstance(v, int) and not isinstance(v, bool) else dv
+        elif isinstance(dv, float):
+            cfg[k] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else dv
+        elif isinstance(dv, str):
+            cfg[k] = v if isinstance(v, str) else dv
+        elif isinstance(dv, dict):
+            cfg[k] = v if isinstance(v, dict) else {}
+    for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area', 'capture_target'):
+        if cfg.get(k) is not None and not isinstance(cfg.get(k), dict):
+            cfg[k] = None
+    if cfg.get('team_box_pos') is not None:
+        p = cfg['team_box_pos']
+        if not (isinstance(p, (list, tuple)) and len(p) == 2 and all((isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x in p))):
+            cfg['team_box_pos'] = None
     if loaded is not None:
         for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
             if isinstance(cfg.get(k), dict) and 'source' not in cfg[k]:
                 cfg[k] = dict(cfg[k], source='manual')
                 cfg['manual_backup'][k] = dict(cfg[k])
-    if not isinstance(cfg.get('auto_profiles'), dict):
-        cfg['auto_profiles'] = {}
-    if cfg.get('capture_target') is not None and not isinstance(cfg.get('capture_target'), dict):
-        cfg['capture_target'] = None
     if isinstance(cfg.get('capture_target'), dict):
         cfg['capture_target'].pop('hwnd', None)
-    if loaded is not None and loaded.get('cfg_ver', 1) < 2:
+
+    def _ver(key, default):
+        v = loaded.get(key, default)
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else default
+
+    if loaded is not None and _ver('cfg_ver', 1) < 2:
         cfg['stop_at_zero'] = False
     if loaded is not None and 'auto_hide' not in loaded:
         cfg['auto_hide'] = not bool(loaded.get('hide_never', False))
-    if loaded is not None and loaded.get('hk_ver', 0) < 108 and (loaded.get('reset_hotkey') == 'F12'):
+    if loaded is not None and _ver('hk_ver', 0) < 108 and (loaded.get('reset_hotkey') == 'F12'):
         cfg['reset_hotkey'] = 'F10'
     cfg['hk_ver'] = 108
-    if loaded is not None and loaded.get('thr_ver', 0) < 1101 and (abs(float(loaded.get('match_thr', 0.7)) - 0.7) < 1e-06):
+    if loaded is not None and _ver('thr_ver', 0) < 1101 and (abs(_ver('match_thr', 0.7) - 0.7) < 1e-06):
         cfg['match_thr'] = 0.6
     cfg['thr_ver'] = 1101
     cfg.pop('hide_never', None)
@@ -141,11 +164,26 @@ def load_config():
     return cfg
 
 def save_config(cfg):
+    tmp_path = None
     try:
-        with open(CONFIG, 'w', encoding='utf-8') as f:
+        parent = os.path.dirname(os.path.abspath(CONFIG)) or '.'
+        os.makedirs(parent, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(prefix='.cfg_', suffix='.tmp', dir=parent)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONFIG)
+        tmp_path = None
+        return True
     except Exception:
-        pass
+        log_error('save config')
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        return False
 
 def make_click_through(win):
     try:
@@ -660,7 +698,7 @@ def freshness(rec, ref):
     fresh = [k for k, t in rec.get('dmg_t', {}).items() if ref - t <= DMG_STALE and not (st is not None and st <= ref and st > t and t < ref)]
     return (fresh, ages)
 
-def build_fight_data(rec, final, hp_color, qi_color):
+def build_fight_data(rec, final, hp_color, qi_color, stale_ref=None):
     final = max(float(final), 0.1)
     def dedup(rows):
         out = []
@@ -695,13 +733,29 @@ def build_fight_data(rec, final, hp_color, qi_color):
         used.add(name)
         members.append({'name': name, 'dps': [round_dps(per.get(k)) for _t, _team, per in d], 'final': round_dps(last.get(k)) if k in last else None})
     snapshot = rec.get('final', final) is None
-    fresh, ages = freshness(rec, rec.get('t0', 0.0) + final)
-    stale = {rec['names'].get(k) or k: round(a, 1) for k, a in ages.items() if k not in fresh}
+    ref = rec.get('t0', 0.0) + final if stale_ref is None else float(stale_ref)
+    fresh, ages = freshness(rec, ref)
+    fresh_set = set(fresh)
+    stale = {rec['names'].get(k) or k: round(a, 1) for k, a in ages.items() if k not in fresh_set}
+    if snapshot and stale:
+        team_final = None
+        fresh_keys = [k for k in keys if k in fresh_set and last.get(k) is not None]
+        for k, m in zip(keys, members):
+            if k not in fresh_set:
+                m['final'] = None
+        team_partial = (
+            {'dps': round_dps(sum((last[k] for k in fresh_keys))),
+             'players': [m['name'] for k, m in zip(keys, members) if k in fresh_set and last.get(k) is not None]}
+            if fresh_keys else None
+        )
+    else:
+        team_final = round_dps(d[-1][1]) if d else None
+        team_partial = None if snapshot else rec.get('team_partial')
     notes = ['Mid-fight snapshot, not a confirmed final result'] if snapshot else []
     if stale:
         when = 'snapshot' if snapshot else 'end'
         notes.append('Uncertain: ' + ', '.join((f'{n} last read {a:.1f} s before the {when}' for n, a in stale.items())))
-    return {'final': final, 'when': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rec['wall'])), 't': [x[0] for x in s], 'hp': [x[1] for x in s], 'qi': [x[2] for x in s], 'dt': [x[0] for x in d], 'team': [round_dps(x[1]) for x in d], 'team_final': round_dps(d[-1][1]) if d else None, 'members': members, 'hp_color': hp_color, 'qi_color': qi_color, 'snapshot': snapshot, 'stale': stale, 'note': '; '.join(notes), 'team_partial': None if snapshot else rec.get('team_partial'), 'gaps': sorted({round(float(g), 2) for g in (rec.get('gaps') or ()) if float(g) <= final + 1e-06})}
+    return {'final': final, 'when': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rec['wall'])), 't': [x[0] for x in s], 'hp': [x[1] for x in s], 'qi': [x[2] for x in s], 'dt': [x[0] for x in d], 'team': [round_dps(x[1]) for x in d], 'team_final': team_final, 'members': members, 'hp_color': hp_color, 'qi_color': qi_color, 'snapshot': snapshot, 'stale': stale, 'note': '; '.join(notes), 'team_partial': team_partial, 'gaps': sorted({round(float(g), 2) for g in (rec.get('gaps') or ()) if float(g) <= final + 1e-06})}
 
 def write_fight_csv(path, data):
     names = [m['name'] for m in data['members']]
@@ -1604,6 +1658,7 @@ class HudWorker(threading.Thread):
         active = frame[oy:oy + ah, ox:ox + aw]
         s = hud_scale(active)
         need = st['need']
+        gen = st.get('gen')
         res = (frame.shape[1], frame.shape[0])
         mon = st.get('mon')
         mon_t = (int(mon['left']), int(mon['top']), int(mon['width']), int(mon['height'])) if isinstance(mon, dict) else None
@@ -1620,7 +1675,7 @@ class HudWorker(threading.Thread):
                 bars_active = [tuple(locked[0]), tuple(locked[1])]
                 hb = [locked[0][0] + ox, locked[0][1] + oy, locked[0][2], locked[0][3]]
                 qb = [locked[1][0] + ox, locked[1][1] + oy, locked[1][2], locked[1][3]]
-                payload = {'hp': hb, 'qi': qb, 'hp_img': frame[hb[1]:hb[1] + hb[3], hb[0]:hb[0] + hb[2]].copy(), 'qi_img': frame[qb[1]:qb[1] + qb[3], qb[0]:qb[0] + qb[2]].copy(), 'res': res, 'mon': mon_t}
+                payload = {'hp': hb, 'qi': qb, 'hp_img': frame[hb[1]:hb[1] + hb[3], hb[0]:hb[0] + hb[2]].copy(), 'qi_img': frame[qb[1]:qb[1] + qb[3], qb[0]:qb[0] + qb[2]].copy(), 'res': res, 'mon': mon_t, 'gen': gen}
                 if want_bars:
                     self._put('bars', payload)
                 else:
@@ -1642,7 +1697,7 @@ class HudWorker(threading.Thread):
             st_ic = self._stable(self.icon_hist, 'type', s)
             if st_ic is not None:
                 bx, by, bw, bh = st_ic['box']
-                self._put('icon', {'type': st_ic['type'], 'box': [bx + ox, by + oy, bw, bh], 'res': res, 'mon': mon_t})
+                self._put('icon', {'type': st_ic['type'], 'box': [bx + ox, by + oy, bw, bh], 'res': res, 'mon': mon_t, 'gen': gen})
         if 'team_area' in need:
             tm = hud_find_team(active)
             self.team_hist.append(tm)
@@ -1652,12 +1707,12 @@ class HudWorker(threading.Thread):
                 stable3 = self._stable(self.team_hist, 'rows', s) is not None
                 crop = frame[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].copy()
                 if crop.size:
-                    self._put('team_prop', {'box': box, 'rows': tm['rows'], 'pitch': tm['pitch'], 'bar_ys': tm['bar_ys'], 'needs_ocr': tm['needs_ocr'], 'stable3': stable3, 'crop': crop, 'scale': s, 'excl': excl_client, 'res': res, 'mon': mon_t})
+                    self._put('team_prop', {'box': box, 'rows': tm['rows'], 'pitch': tm['pitch'], 'bar_ys': tm['bar_ys'], 'needs_ocr': tm['needs_ocr'], 'stable3': stable3, 'crop': crop, 'scale': s, 'excl': excl_client, 'res': res, 'mon': mon_t, 'gen': gen})
         if 'dmg_area' in need and st.get('ocr_ready'):
             px, py = (max(0, aw - round(0.463 * s)), round(0.07 * s))
             patch = active[py:min(ah, round(0.613 * s)), px:, :3].copy()
             if patch.size:
-                self._put('dmg_patch', {'patch': patch, 'frame': active.copy(), 'ox': ox, 'oy': oy, 'px': px, 'py': py, 'scale': s, 'team_count': st.get('team_count'), 'excl': excl_active, 'res': res, 'mon': mon_t})
+                self._put('dmg_patch', {'patch': patch, 'frame': active.copy(), 'ox': ox, 'oy': oy, 'px': px, 'py': py, 'scale': s, 'team_count': st.get('team_count'), 'excl': excl_active, 'res': res, 'mon': mon_t, 'gen': gen})
 
     def run(self):
         if cv2 is None:
@@ -1706,6 +1761,20 @@ class HudWorker(threading.Thread):
                 except Exception:
                     pass
 
+def clamp_widget_center(cx, cy, w, h, mon):
+    mw, mh = (int(mon['width']), int(mon['height']))
+    hw, hh = (int(w) // 2, int(h) // 2)
+    cx = min(max(int(cx), hw), max(hw, mw - (int(w) - hw)))
+    cy = min(max(int(cy), hh), max(hh, mh - (int(h) - hh)))
+    return (cx, cy)
+
+def clamp_box_origin(x, y, w, h, mon):
+    left, top = (int(mon['left']), int(mon['top']))
+    mw, mh = (int(mon['width']), int(mon['height']))
+    x = min(max(int(x), left), max(left, left + mw - int(w)))
+    y = min(max(int(y), top), max(top, top + mh - int(h)))
+    return (x, y)
+
 class DragText:
 
     def __init__(self, app, key):
@@ -1742,15 +1811,21 @@ class DragText:
         if f is None:
             f = self.fonts[size] = tkfont.Font(family='Segoe UI', size=size, weight='bold')
         w, h = (f.measure(text) + 12, f.metrics('linespace') + 10)
-        pos = self.app.cfg.get('pos_' + self.key)
+        m = self.app.mon
+        res = f"{int(m['width'])}x{int(m['height'])}"
+        lp = self.app.cfg.get('layout_pos')
+        lpos = lp.get(res) if isinstance(lp, dict) else None
+        pos = lpos.get('pos_' + self.key) if isinstance(lpos, dict) else None
+        if not (isinstance(pos, (list, tuple)) and len(pos) == 2):
+            pos = self.app.cfg.get('pos_' + self.key)
         if self.drag is not None:
             cx, cy = (self.cx, self.cy)
         elif isinstance(pos, (list, tuple)) and len(pos) == 2:
             cx, cy = (int(pos[0]), int(pos[1]))
         else:
             cx, cy = (int(dx), int(dy))
+        cx, cy = clamp_widget_center(cx, cy, w, h, m)
         self.cx, self.cy, self.w, self.h = (cx, cy, w, h)
-        m = self.app.mon
         sig = (text, color, size, w, h, cx, cy, m['left'], m['top'])
         if sig != self.sig:
             self.cv.configure(width=w, height=h)
@@ -1773,13 +1848,20 @@ class DragText:
         if self.drag is None:
             return
         m = self.app.mon
-        self.cx = min(max(e.x_root - m['left'] - self.drag[0], 0), m['width'])
-        self.cy = min(max(e.y_root - m['top'] - self.drag[1], 0), m['height'])
+        self.cx, self.cy = clamp_widget_center(e.x_root - m['left'] - self.drag[0], e.y_root - m['top'] - self.drag[1], self.w, self.h, m)
         self.win.geometry(f"+{m['left'] + self.cx - self.w // 2}+{m['top'] + self.cy - self.h // 2}")
 
     def release(self, e):
         if self.drag is not None:
-            self.app.setv('pos_' + self.key, [int(self.cx), int(self.cy)])
+            m = self.app.mon
+            pos = [int(self.cx), int(self.cy)]
+            if m:
+                res = f"{int(m['width'])}x{int(m['height'])}"
+                lp = self.app.cfg.get('layout_pos')
+                if not isinstance(lp, dict):
+                    lp = self.app.cfg['layout_pos'] = {}
+                lp.setdefault(res, {})['pos_' + self.key] = list(pos)
+            self.app.setv('pos_' + self.key, pos)
         self.drag = None
         self.sig = None
 
@@ -1801,6 +1883,7 @@ class App:
     resume_at = None
     pct_stale = None
     icon_gen = 0
+    hud_gen = 0
     last_fg_hwnd = None
     dmg_short_reads = 0
     hud_worker = None
@@ -1896,8 +1979,13 @@ class App:
         self.resume_at = None
         self.pct_stale = set()
         self.icon_gen = 0
+        self.hud_gen = 0
         self.last_fg_hwnd = None
         self.dmg_short_reads = 0
+        cv2_disabled_auto = False
+        if cv2 is None and self.cfg.get('auto_hud', True):
+            self.cfg['auto_hud'] = False
+            cv2_disabled_auto = True
         if self.can_switch_client():
             try:
                 fg_h, wins = _enum_win32_windows()
@@ -1927,7 +2015,9 @@ class App:
         self.root.attributes('-topmost', True)
         self.root.configure(bg=GOLD)
         self.root.geometry('+40+40')
-        if self.client_paused and self.client_pause_reason:
+        if cv2_disabled_auto:
+            init_status = 'Auto-detect needs OpenCV (cv2). Use Mark buttons for manual setup.'
+        elif self.client_paused and self.client_pause_reason:
             init_status = self.client_pause_reason
         elif self.all_enabled_manual():
             init_status = 'All regions are manual. Click Use auto (all) to use auto-detect.'
@@ -1988,7 +2078,8 @@ class App:
         b_qi = self.btn(left, 'Mark Qi bar', lambda: self.mark('qi'))
         b_qi.bind('<Button-3>', lambda _e: self.use_auto_detection(['qi']))
         self.btn(left, 'Recalibrate colours', self.recalibrate)
-        self.chk(left, 'Show overlay', self.show)
+        c_ov = self.chk(left, 'Show overlay', self.show)
+        c_ov.bind('<Button-3>', lambda _e: self.reset_overlay_positions())
         self.show_hp_pct = tk.BooleanVar(value=bool(self.cfg['show_hp_pct']))
         self.chk(left, 'Show HP %', self.show_hp_pct, lambda: self.setv('show_hp_pct', bool(self.show_hp_pct.get())))
         self.show_qi_pct = tk.BooleanVar(value=bool(self.cfg['show_qi_pct']))
@@ -2328,6 +2419,10 @@ class App:
         self.cfg[key] = val
         self.touch()
 
+    def _flush_config(self):
+        if not save_config(self.cfg):
+            self.set_status('Could not save settings (see gujaboss_error.log)')
+
     def touch(self):
         root = getattr(self, 'root', None)
         if root is None:
@@ -2337,7 +2432,7 @@ class App:
                 root.after_cancel(self.save_job)
             except Exception:
                 pass
-        self.save_job = root.after(300, lambda: save_config(self.cfg))
+        self.save_job = root.after(300, self._flush_config)
 
     def quit(self):
         recs = {}
@@ -2535,6 +2630,7 @@ class App:
         if rect.get('hwnd') is not None:
             self.last_game_hwnd = rect['hwnd']
         if not same or size_changed or was_pending or hwnd_changed:
+            self.discard_stale_hud_work()
             self.clear_name_state()
         m = self.mon
         if not same:
@@ -2544,18 +2640,7 @@ class App:
                     ov.geometry(f"{m['width']}x{m['height']}+{m['left']}+{m['top']}")
                 except Exception:
                     pass
-            tbox = getattr(self, 'tbox', None)
-            if tbox is not None and hasattr(tbox, 'geometry'):
-                pos = self.cfg.get('team_box_pos')
-                if pos:
-                    cx = min(max(int(pos[0]), m['left']), m['left'] + m['width'] - 60)
-                    cy = min(max(int(pos[1]), m['top']), m['top'] + m['height'] - 40)
-                else:
-                    cx, cy = (max(m['width'] - 260, 0) + m['left'], 220 + m['top'])
-                try:
-                    tbox.geometry(f'+{cx}+{cy}')
-                except Exception:
-                    pass
+            self._place_tbox()
         if size_changed or was_pending:
             self.hud_team_ocr = None
             self.hud_dmg_ocr = None
@@ -2563,12 +2648,25 @@ class App:
             self.hud_update_state()
             if self.hud_worker is not None:
                 self.hud_worker.wake(reset=True)
-        return (not same) or was_pending
+        elif hwnd_changed:
+            if self.hud_reval is None:
+                self.hud_reval = set()
+            for k in ('hp', 'qi'):
+                r = self.cfg.get(k)
+                if isinstance(r, dict) and r.get('source') == 'auto':
+                    self.hud_reval.add(k)
+            self.hud_update_state()
+            if self.hud_worker is not None:
+                self.hud_worker.wake(reset=True)
+        elif not same:
+            self.hud_update_state()
+        return (not same) or was_pending or hwnd_changed
 
     def capture_paused(self):
         return bool((not self.client_found or self.client_paused) and self.cfg.get('auto_hud', True) and not self.all_enabled_manual())
 
     def discard_stale_hud_work(self):
+        self.hud_gen += 1
         q = self.hud_q
         if q is not None:
             while True:
@@ -2620,6 +2718,12 @@ class App:
             self.same.pop('icon', None)
 
     def _hud_payload_matches(self, data):
+        g = data.get('gen')
+        if g is not None:
+            if g != self.hud_gen:
+                return False
+        elif self.hud_gen > 0:
+            return False
         if not self.mon:
             return True
         m = data.get('mon')
@@ -2759,6 +2863,12 @@ class App:
 
     def on_auto_hud_toggle(self):
         on = bool(self.auto_hud.get())
+        if on and cv2 is None:
+            self.cfg['auto_hud'] = False
+            self.auto_hud.set(False)
+            self.set_status('Auto-detect needs OpenCV (cv2). Use Mark buttons for manual setup.')
+            return
+        was_paused = self.client_paused
         self.setv('auto_hud', on)
         if not on:
             self.client_found = True
@@ -2768,6 +2878,8 @@ class App:
             self.resume_at = None
             self.pct_stale = set()
             self.hud_update_state()
+            if was_paused:
+                self.set_status('Auto-detect off (manual capture is not paused when covered).')
         else:
             if getattr(self, 'sct', None) is not None and not self.all_enabled_manual():
                 self.poll_game_client()
@@ -2777,6 +2889,12 @@ class App:
                 self.hud_worker.wake(reset=True)
 
     def redetect_hud(self):
+        if cv2 is None:
+            self.cfg['auto_hud'] = False
+            if hasattr(self, 'auto_hud'):
+                self.auto_hud.set(False)
+            self.set_status('Auto-detect needs OpenCV (cv2). Use Mark buttons for manual setup.')
+            return
         if not self.cfg.get('auto_hud', True):
             self.cfg['auto_hud'] = True
             if hasattr(self, 'auto_hud'):
@@ -2788,6 +2906,7 @@ class App:
             return
         if getattr(self, 'sct', None) is not None:
             self.poll_game_client()
+        self.discard_stale_hud_work()
         res = f"{self.mon['width']}x{self.mon['height']}" if self.mon else None
         prof = (self.cfg.get('auto_profiles') or {}).get(res)
         for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
@@ -2814,6 +2933,12 @@ class App:
         self.set_status(self.client_pause_reason if self.client_paused and self.client_pause_reason else 'Waiting for clear boss bars')
 
     def use_auto_detection(self, keys=None):
+        if cv2 is None:
+            self.cfg['auto_hud'] = False
+            if hasattr(self, 'auto_hud'):
+                self.auto_hud.set(False)
+            self.set_status('Auto-detect needs OpenCV (cv2). Use Mark buttons for manual setup.')
+            return
         all_keys = ('hp', 'qi', 'icon', 'team_area', 'dmg_area')
         if keys is None:
             target_keys = list(all_keys)
@@ -2828,11 +2953,15 @@ class App:
             if hasattr(self, 'auto_hud'):
                 self.auto_hud.set(True)
         backups = self.cfg.setdefault('manual_backup', {})
+        res = f"{self.mon['width']}x{self.mon['height']}" if self.mon else None
+        prof = (self.cfg.get('auto_profiles') or {}).get(res)
         for k in target_keys:
             cur = self.cfg.get(k)
             if isinstance(cur, dict) and cur.get('source') == 'manual':
                 backups[k] = dict(cur)
             self.cfg[k] = None
+            if isinstance(prof, dict):
+                prof.pop(k, None)
             if self.hud_reval is not None:
                 self.hud_reval.discard(k)
         if 'team_area' in target_keys:
@@ -2846,6 +2975,7 @@ class App:
         if 'icon' in target_keys:
             self.icon_scale = None
             self.clear_name_state()
+        self.discard_stale_hud_work()
         self.touch()
         if getattr(self, 'sct', None) is not None and not self.all_enabled_manual():
             self.poll_game_client()
@@ -2924,7 +3054,7 @@ class App:
         return tuple(out)
 
     def hud_need(self):
-        if not self.cfg.get('auto_hud', True):
+        if cv2 is None or not self.cfg.get('auto_hud', True):
             return set()
         need = set()
         reval = self.hud_reval or set()
@@ -2963,6 +3093,7 @@ class App:
         idle = self.tstate == 'idle'
         self.hud_state = {
             'need': need,
+            'gen': self.hud_gen,
             'mon': None if paused else (dict(self.mon) if self.mon else None),
             'paused': paused,
             'bars': bars,
@@ -3159,6 +3290,7 @@ class App:
                         meta = {k: data[k] for k in ('box', 'bar_ys', 'pitch', 'rows', 'scale', 'excl', 'res')}
                         if 'mon' in data:
                             meta['mon'] = data['mon']
+                        meta['gen'] = data.get('gen', self.hud_gen)
                         if w.submit('hud_team', data['crop'], now, meta):
                             self.hud_team_job_t = now
                             ocr_free = w.jobs.qsize() < 2
@@ -3181,6 +3313,7 @@ class App:
                     meta = {k: data[k] for k in ('frame', 'ox', 'oy', 'px', 'py', 'scale', 'team_count', 'excl', 'res')}
                     if 'mon' in data:
                         meta['mon'] = data['mon']
+                    meta['gen'] = data.get('gen', self.hud_gen)
                     if w.submit('hud_dmg', data['patch'], now, meta):
                         self.hud_dmg_job_t = now
                         ocr_free = w.jobs.qsize() < 2
@@ -3624,8 +3757,68 @@ class App:
         self.last_team_job = 0.0
         self.hud_update_state()
 
-    def build_team_box(self):
+    def _tbox_size(self):
+        tbox = getattr(self, 'tbox', None)
+        tw = th = 0
+        if tbox is not None:
+            for fn in ('winfo_width', 'winfo_reqwidth'):
+                try:
+                    v = int(getattr(tbox, fn)())
+                    if v > tw:
+                        tw = v
+                except Exception:
+                    pass
+            for fn in ('winfo_height', 'winfo_reqheight'):
+                try:
+                    v = int(getattr(tbox, fn)())
+                    if v > th:
+                        th = v
+                except Exception:
+                    pass
+        return (max(60, tw), max(40, th))
+
+    def _place_tbox(self):
+        tbox = getattr(self, 'tbox', None)
         m = self.mon
+        if tbox is None or not m or not hasattr(tbox, 'geometry'):
+            return
+        tw, th = self._tbox_size()
+        res = f"{int(m['width'])}x{int(m['height'])}"
+        lp = self.cfg.get('layout_pos')
+        lpos = lp.get(res) if isinstance(lp, dict) else None
+        rel = lpos.get('team_box_rel') if isinstance(lpos, dict) else None
+        if isinstance(rel, (list, tuple)) and len(rel) == 2:
+            px, py = (int(m['left']) + int(rel[0]), int(m['top']) + int(rel[1]))
+        else:
+            pos = self.cfg.get('team_box_pos')
+            if isinstance(pos, (list, tuple)) and len(pos) == 2:
+                try:
+                    px, py = (int(pos[0]), int(pos[1]))
+                except Exception:
+                    px, py = (max(int(m['width']) - max(260, tw), 0) + int(m['left']), 220 + int(m['top']))
+            else:
+                px, py = (max(int(m['width']) - max(260, tw), 0) + int(m['left']), 220 + int(m['top']))
+        px, py = clamp_box_origin(px, py, tw, th, m)
+        try:
+            tbox.geometry(f'+{px}+{py}')
+        except Exception:
+            pass
+
+    def reset_overlay_positions(self):
+        for k in ('pos_hp', 'pos_qi', 'pos_timer'):
+            self.cfg.pop(k, None)
+        self.cfg['team_box_pos'] = None
+        m = self.mon
+        lp = self.cfg.get('layout_pos')
+        if m and isinstance(lp, dict):
+            lp.pop(f"{int(m['width'])}x{int(m['height'])}", None)
+        for dt in (getattr(self, 'dtext', None) or {}).values():
+            dt.sig = None
+        self._place_tbox()
+        self.touch()
+        self.set_status('Overlay positions reset.')
+
+    def build_team_box(self):
         self.tbox = tk.Toplevel(self.root)
         self.tbox.overrideredirect(True)
         self.tbox.attributes('-topmost', True)
@@ -3643,13 +3836,7 @@ class App:
             w.bind('<B1-Motion>', self.tb_move)
             w.bind('<ButtonRelease-1>', self.tb_release)
             w.configure(cursor='fleur')
-        pos = self.cfg.get('team_box_pos') or [max(m['width'] - 260, 0) + m['left'], 220 + m['top']]
-        try:
-            px = min(max(int(pos[0]), m['left']), m['left'] + m['width'] - 60)
-            py = min(max(int(pos[1]), m['top']), m['top'] + m['height'] - 40)
-        except Exception:
-            px, py = (m['left'] + 100, m['top'] + 100)
-        self.tbox.geometry(f'+{px}+{py}')
+        self._place_tbox()
         self.tbox.withdraw()
 
     def apply_team_style(self):
@@ -3673,12 +3860,22 @@ class App:
 
     def tb_move(self, e):
         m = self.mon
-        x = min(max(e.x_root - self.tb_off[0], m['left']), m['left'] + m['width'] - 40)
-        y = min(max(e.y_root - self.tb_off[1], m['top']), m['top'] + m['height'] - 30)
+        tw, th = self._tbox_size()
+        x, y = clamp_box_origin(e.x_root - self.tb_off[0], e.y_root - self.tb_off[1], tw, th, m)
         self.tbox.geometry(f'+{x}+{y}')
 
     def tb_release(self, e):
-        self.setv('team_box_pos', [self.tbox.winfo_x(), self.tbox.winfo_y()])
+        m = self.mon
+        tw, th = self._tbox_size()
+        x, y = (int(self.tbox.winfo_x()), int(self.tbox.winfo_y()))
+        if m:
+            x, y = clamp_box_origin(x, y, tw, th, m)
+            res = f"{int(m['width'])}x{int(m['height'])}"
+            lp = self.cfg.get('layout_pos')
+            if not isinstance(lp, dict):
+                lp = self.cfg['layout_pos'] = {}
+            lp.setdefault(res, {})['team_box_rel'] = [x - int(m['left']), y - int(m['top'])]
+        self.setv('team_box_pos', [x, y])
 
     def set_status(self, msg, now=None):
         self.status.set(msg)
@@ -3799,24 +3996,45 @@ class App:
             old['stop_save_at'] = None
             self.write_fight(old, old['final'], now)
 
-    def write_fight(self, rec, final, now):
+    def write_fight(self, rec, final, now, stale_ref=None):
         root = os.path.join(APP_DIR, 'Fights')
+        staged = {}
+        folder = rec.get('folder')
+        created_folder = False
         try:
-            data = build_fight_data(rec, final, self.cfg['hp_text'], self.cfg['qi_text'])
-            folder = rec.get('folder')
+            data = build_fight_data(rec, final, self.cfg['hp_text'], self.cfg['qi_text'], stale_ref=stale_ref)
             if not folder:
                 stamp = time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(rec['wall']))
                 folder, n = (os.path.join(root, stamp), 2)
                 while os.path.exists(folder):
                     folder, n = (os.path.join(root, f'{stamp}_{n}'), n + 1)
-            os.makedirs(folder, exist_ok=True)
+                os.makedirs(folder, exist_ok=False)
+                created_folder = True
+            else:
+                os.makedirs(folder, exist_ok=True)
+            for ext, writer in (('.csv', write_fight_csv), ('.html', write_fight_html), ('.png', render_fight_png)):
+                fd, tmp_path = tempfile.mkstemp(prefix='.fight_', suffix=ext, dir=folder)
+                os.close(fd)
+                staged[ext] = tmp_path
+                writer(tmp_path, data)
+                if not (os.path.isfile(tmp_path) and os.path.getsize(tmp_path) > 0):
+                    raise OSError(f'Incomplete export for {ext}')
             base = os.path.join(folder, 'fight')
-            write_fight_csv(base + '.csv', data)
-            write_fight_html(base + '.html', data)
-            render_fight_png(base + '.png', data)
+            for ext in ('.csv', '.html', '.png'):
+                os.replace(staged.pop(ext), base + ext)
             rec['folder'] = folder
             self.set_status(f'Saved to Fights/{os.path.basename(folder)} (png, html, csv)', now)
         except Exception as e:
+            for tmp_path in staged.values():
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if created_folder and folder:
+                try:
+                    os.rmdir(folder)
+                except OSError:
+                    pass
             log_error('save fight')
             self.set_status(f'Could not save the fight: {str(e)[:60]}', now)
 
@@ -3829,7 +4047,8 @@ class App:
             if self.tstate != 'run' or not self.stop_pending() or stuck:
                 cur['pending_save'] = False
                 cur['stop_save_at'] = None
-                self.write_fight(cur, max(now - cur['t0'], 0.1), now)
+                stale_ref = t_save if (stuck and t_save is not None and (cur.get('dmg_sample_t') or 0.0) <= t_save) else None
+                self.write_fight(cur, max(now - cur['t0'], 0.1), now, stale_ref=stale_ref)
         for fid, rec in list(self.pending_recs.items()):
             if rec is self.rec and not self.can_read_dmg():
                 rec['read_until'] = min(rec['read_until'], now) if rec['read_until'] is not None else now
@@ -4089,7 +4308,7 @@ class App:
     def dps_tick(self, now):
         self.ocr_drain()
         self.finalize_tick(now)
-        want_box = bool(self.cfg.get('team_box_on')) and (not self.hidden or self.box_preview.get())
+        want_box = bool(self.cfg.get('team_box_on')) and bool(self.show.get()) and (not self.hidden or self.box_preview.get())
         if want_box != self.tbox_shown:
             self.tbox_shown = want_box
             if want_box:
@@ -4200,21 +4419,40 @@ class App:
             self.draw_at(x, y, text, fg, size, 'w')
 
     def recalibrate(self):
+        updated = 0
         auto_updated = False
         for k in ('hp', 'qi'):
-            r = self.cfg[k]
-            if r:
-                img = self.grab_region(k)
-                if img is not None:
-                    r.update(calibrate(img))
-                    if r.get('source') == 'auto':
-                        auto_updated = True
+            r = self.cfg.get(k)
+            if not isinstance(r, dict):
+                continue
+            img = self.grab_region(k)
+            if img is not None and img.size > 0:
+                try:
+                    cal = calibrate(img)
+                except Exception:
+                    continue
+                r.update(cal)
+                updated += 1
+                if r.get('source') == 'auto':
+                    auto_updated = True
+                elif r.get('source') == 'manual':
+                    self.cfg.setdefault('manual_backup', {})[k] = dict(r)
+        if updated == 0:
+            if self.capture_paused():
+                self.status.set(self.client_pause_reason or 'Capture paused.')
+            else:
+                self.status.set('Nothing to recalibrate.')
+            return False
         if auto_updated:
             self.save_auto_profile()
         self.touch()
         self.status.set('Colours recalibrated.')
+        return True
 
     def mark(self, key):
+        if self.capture_paused():
+            self.status.set(self.client_pause_reason or 'Capture paused.')
+            return
         self.ov.withdraw()
         win = tk.Toplevel(self.root)
         win.overrideredirect(True)
@@ -4254,16 +4492,29 @@ class App:
         win.focus_force()
 
     def save_manual_region(self, key, x0, y0, x1, y1):
+        if self.capture_paused():
+            self.status.set(self.client_pause_reason or 'Capture paused.')
+            return False
         if x1 - x0 < 10 or y1 - y0 < 2:
             self.status.set('Area too small.')
             return False
         r = {'x': int(x0), 'y': int(y0), 'w': int(x1 - x0), 'h': int(y1 - y0), 'source': 'manual'}
+        if not region_fits(r, self.mon):
+            self.status.set('Marked area is outside the current window.')
+            return False
         if key in ('hp', 'qi'):
-            if region_fits(r, self.mon):
-                r.update(calibrate(self.grab(r)))
-            if self.hud_reval is not None:
-                self.hud_reval.discard(key)
-        elif key == 'icon':
+            try:
+                img = self.grab(r)
+                if img is None or img.size == 0:
+                    raise ValueError('empty capture')
+                cal = calibrate(img)
+            except Exception:
+                self.status.set('Could not capture bar pixels.')
+                return False
+            r.update(cal)
+        if self.hud_reval is not None:
+            self.hud_reval.discard(key)
+        if key == 'icon':
             self.icon_scale = None
             self.clear_name_state()
             self.ensure_icon_templates(min(r['w'], r['h']))
@@ -4274,6 +4525,8 @@ class App:
             self.dmg_short_reads = 0
         self.cfg[key] = r
         self.cfg.setdefault('manual_backup', {})[key] = dict(r)
+        if key == 'icon':
+            self.update_icon_preview()
         if key in ('hp', 'qi') and self.pct_stale:
             self.pct_stale.discard(key)
         if self.all_enabled_manual():
@@ -4461,7 +4714,9 @@ class App:
             note = {'shield': '  (shield phase)', 'gone': '  (bar not visible)'}.get(self.bar_state, '') if has_hp else ''
             self.status.set('  |  '.join(parts) + note)
         elif not has_hp and not parts and now >= self.status_until and self.cfg.get('auto_hud', True):
-            if self.all_enabled_manual():
+            if cv2 is None:
+                self.status.set('Auto-detect needs OpenCV (cv2). Use Mark buttons for manual setup.')
+            elif self.all_enabled_manual():
                 self.status.set('All regions are manual. Click Use auto (all) to use auto-detect.')
             else:
                 self.status.set('Waiting for clear boss bars')
