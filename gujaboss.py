@@ -1,5 +1,6 @@
 import ctypes
 import json
+import math
 import os
 import difflib
 import queue
@@ -76,6 +77,9 @@ OCR_DMG_EVERY = 1.0
 OCR_TEAM_EVERY = 4.0
 OCR_TEAM_IDLE = 10.0
 DONE_READ = 4.0
+FINALIZE_GRACE = 1.5
+QUIT_WAIT = 0.5
+STATUS_HOLD = 4.0
 BOX_KEY = '#010101'
 BG = '#0a0a0a'
 PANEL = '#161616'
@@ -552,17 +556,38 @@ def clean_name(text):
     t = re.sub('^[^A-Za-z\\u00c0-\\u024f\\u4e00-\\u9fff\\u3040-\\u30ff\\uac00-\\ud7af]+', '', t).strip()
     return t
 
+def round_dps(v):
+    return None if v is None else int(math.floor(float(v) + 0.5))
+
+def fmt_dps(v):
+    r = round_dps(v)
+    return '—' if r is None else f'{r:,}'
+
 def build_fight_data(rec, final, hp_color, qi_color):
     final = max(float(final), 0.1)
-    s = [x for x in rec['s'] if x[0] <= final + 1e-06]
-    d = [x for x in rec['d'] if x[0] <= final + 1e-06]
+    def dedup(rows):
+        out = []
+        for x in rows:
+            rt = max(0.0, round(float(x[0]), 2))
+            item = (rt,) + tuple(x[1:])
+            if out and out[-1][0] == rt:
+                out[-1] = item
+            else:
+                out.append(item)
+        return out
+    s = dedup(x for x in rec['s'] if x[0] <= final + 1e-06)
+    fd = rec.get('final_dps')
+    if fd is not None:
+        d = dedup([x for x in rec['d'] if x[0] < final - 1e-06] + [(final, fd[1], dict(fd[2]))])
+    else:
+        d = dedup(x for x in rec['d'] if x[0] <= final + 1e-06)
     keys = []
     for _t, _team, per in d:
         for k in per:
             if k not in keys:
                 keys.append(k)
     last = d[-1][2] if d else {}
-    keys.sort(key=lambda k: -last.get(k, 0.0))
+    keys.sort(key=lambda k: -(last.get(k) if last.get(k) is not None else -1.0))
     used, members = (set(), [])
     for k in keys:
         name = rec['names'].get(k) or k
@@ -571,8 +596,8 @@ def build_fight_data(rec, final, hp_color, qi_color):
             name = f'{base} ({n})'
             n += 1
         used.add(name)
-        members.append({'name': name, 'dps': [per.get(k) for _t, _team, per in d], 'final': last.get(k, 0.0)})
-    return {'final': final, 'when': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rec['wall'])), 't': [round(x[0], 2) for x in s], 'hp': [x[1] for x in s], 'qi': [x[2] for x in s], 'dt': [round(x[0], 2) for x in d], 'team': [x[1] for x in d], 'team_final': d[-1][1] if d else 0.0, 'members': members, 'hp_color': hp_color, 'qi_color': qi_color}
+        members.append({'name': name, 'dps': [round_dps(per.get(k)) for _t, _team, per in d], 'final': round_dps(last.get(k)) if k in last else None})
+    return {'final': final, 'when': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rec['wall'])), 't': [x[0] for x in s], 'hp': [x[1] for x in s], 'qi': [x[2] for x in s], 'dt': [x[0] for x in d], 'team': [round_dps(x[1]) for x in d], 'team_final': round_dps(d[-1][1]) if d else None, 'members': members, 'hp_color': hp_color, 'qi_color': qi_color}
 
 def write_fight_csv(path, data):
     names = [m['name'] for m in data['members']]
@@ -588,10 +613,10 @@ def write_fight_csv(path, data):
         row = [f'{t:.2f}', '' if last_hp is None else f'{last_hp:.1f}', '' if last_qi is None else f'{last_qi:.1f}']
         if t in dmap:
             i = dmap[t]
-            row.append('' if data['team'][i] is None else f"{data['team'][i]:.0f}")
+            row.append('' if data['team'][i] is None else str(round_dps(data['team'][i])))
             for m in data['members']:
                 v = m['dps'][i]
-                row.append('' if v is None else f'{v:.0f}')
+                row.append('' if v is None else str(round_dps(v)))
         else:
             row += [''] * (1 + len(names))
         lines.append(','.join(row))
@@ -651,7 +676,7 @@ def render_fight_png(path, data):
             else:
                 seg.append(p)
     text(L, 22, 'Gujaboss fight', 30, '#ffd966')
-    text(L + 300, 32, f"{data['when']}   |   duration {fmt_mmss(final)}   |   team DPS {data['team_final']:,.0f}", 18, '#d8d8d8')
+    text(L + 300, 32, f"{data['when']}   |   duration {fmt_mmss(final)}   |   team DPS {fmt_dps(data['team_final'])}", 18, '#d8d8d8')
     f1 = panel(110, 410, 100, 25, 'HP % and Qi %', lambda v: f'{v:.0f}%')
     for key, color, label in (('hp', data['hp_color'], 'HP %'), ('qi', data['qi_color'], 'Qi %')):
         pts = [f1(t, v) if v is not None else None for t, v in zip(data['t'], data[key])]
@@ -677,11 +702,11 @@ def render_fight_png(path, data):
         x = L + pw + 24
         d.line((x * S, (ly + 9) * S, (x + 30) * S, (ly + 9) * S), fill=color, width=int(w * S))
         text(x + 40, ly, name if len(name) <= 16 else name[:15] + '…', 17, '#e8e8e8')
-        text(x + 285, ly, f'{fin:,.0f}', 17, color, 'ra')
+        text(x + 285, ly, fmt_dps(fin), 17, color, 'ra')
         ly += 28
     img = img.resize((W, H), Image.LANCZOS)
     img.save(path)
-HTML_TEMPLATE = '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Gujaboss fight</title>\n<style>\n:root{--bg:#0a0a0a;--card:#121212;--gold:#ffd966;--dim:#b0a070;--line:#2a2a2a;--text:#e8e8e8}\n*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 "Segoe UI",system-ui,sans-serif;padding:16px}\nh1{margin:0 0 4px;color:var(--gold);font-size:24px}h2{margin:0 0 8px;color:var(--gold);font-size:16px}\n.sub{color:#d8d8d8;margin-bottom:14px}.card{background:var(--card);border:1px solid #5a4a1a;border-radius:6px;padding:12px;margin-bottom:14px;position:relative}\n.leg{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:8px}.leg span{cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px}\n.leg i{display:inline-block;width:22px;height:4px;border-radius:2px}.leg .off{opacity:.35;text-decoration:line-through}.leg b{color:var(--dim);font-weight:400}\nsvg{width:100%;display:block}text{fill:var(--dim);font-size:12px}\n#tip{position:fixed;pointer-events:none;background:#000d;border:1px solid #5a4a1a;border-radius:4px;padding:6px 8px;font-size:12px;display:none;white-space:nowrap;z-index:9}\n</style></head><body>\n<h1>Gujaboss fight</h1><div class="sub" id="sub"></div>\n<div class="card"><h2>HP % and Qi %</h2><div class="leg" id="leg1"></div><svg id="c1"></svg></div>\n<div class="card"><h2>DPS (damage so far / time)</h2><div class="leg" id="leg2"></div><svg id="c2"></svg></div>\n<div id="tip"></div>\n<script>\nconst D=__DATA__;\nconst PAL=__PAL__;\nconst fm=t=>Math.floor(t/60)+":"+String(Math.floor(t%60)).padStart(2,"0");\nconst nf=v=>Math.round(v).toLocaleString("en-US");\ndocument.getElementById("sub").textContent=D.when+"  |  duration "+fm(D.final)+"  |  team DPS "+nf(D.team_final);\nconst S1=[{n:"HP %",c:D.hp_color,v:D.hp,w:2.2,on:true},{n:"Qi %",c:D.qi_color,v:D.qi,w:2.2,on:true}];\nconst S2=[{n:"Team",c:"#ffffff",v:D.team,w:3.4,on:true,f:D.team_final}].concat(D.members.map((m,i)=>({n:m.name,c:PAL[i%PAL.length],v:m.dps,w:2.2,on:true,f:m.final})));\nconst charts=[{svg:"c1",leg:"leg1",x:D.t,S:S1,fixed:100,fmt:v=>v.toFixed(1)+"%",tick:v=>v+"%"},\n              {svg:"c2",leg:"leg2",x:D.dt,S:S2,fixed:0,fmt:nf,tick:nf}];\nfunction ticks(max){if(max===100)return[0,25,50,75,100];const o=[];const m=Math.pow(10,Math.floor(Math.log10(max)));let st=m;for(const k of [1,2,2.5,5,10]){if(max/(k*m)<=5){st=k*m;break}}for(let v=0;v<=max+1e-9;v+=st)o.push(v);return o}\nfunction ttick(f){for(const s of [5,10,15,30,60,120,300,600,1200,3600])if(f/s<=10){const o=[];for(let t=0;t<=f;t+=s)o.push(t);return o}return[0]}\nfunction draw(ch){\n  const svg=document.getElementById(ch.svg),W=Math.max(svg.parentNode.clientWidth-24,500),H=ch.fixed?280:340;\n  const m={l:70,r:16,t:10,b:28},pw=W-m.l-m.r,ph=H-m.t-m.b;\n  let ymax=ch.fixed;if(!ymax){let mx=0;ch.S.forEach(s=>{if(s.on)s.v.forEach(v=>{if(v>mx)mx=v})});ymax=Math.max(mx*1.08,1)}\n  const X=t=>m.l+Math.min(t/D.final,1)*pw,Y=v=>m.t+ph-(v/ymax)*ph;\n  let h=\'<rect x="\'+m.l+\'" y="\'+m.t+\'" width="\'+pw+\'" height="\'+ph+\'" fill="#121212" stroke="#2a2a2a"/>\';\n  ticks(ymax).forEach(v=>{h+=\'<line x1="\'+m.l+\'" x2="\'+(m.l+pw)+\'" y1="\'+Y(v)+\'" y2="\'+Y(v)+\'" stroke="#2a2a2a"/><text x="\'+(m.l-8)+\'" y="\'+(Y(v)+4)+\'" text-anchor="end">\'+ch.tick(v)+\'</text>\'});\n  ttick(D.final).forEach(t=>{h+=\'<line x1="\'+X(t)+\'" x2="\'+X(t)+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#1d1d1d"/><text x="\'+X(t)+\'" y="\'+(H-8)+\'" text-anchor="middle">\'+fm(t)+\'</text>\'});\n  for(let i=ch.S.length-1;i>=0;i--){const s=ch.S[i];if(!s.on)continue;let d="",pen=false;\n    s.v.forEach((v,j)=>{if(v===null||v===undefined){pen=false;return}d+=(pen?"L":"M")+X(ch.x[j]).toFixed(1)+" "+Y(v).toFixed(1);pen=true});\n    h+=\'<path d="\'+d+\'" fill="none" stroke="\'+s.c+\'" stroke-width="\'+s.w+\'" stroke-linejoin="round"/>\'}\n  h+=\'<line id="cur_\'+ch.svg+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#ffd966" stroke-opacity=".5" style="display:none"/>\';\n  svg.setAttribute("viewBox","0 0 "+W+" "+H);svg.setAttribute("height",H);svg.innerHTML=h;\n  svg.onmousemove=e=>{const r=svg.getBoundingClientRect(),x=(e.clientX-r.left)*(W/r.width);\n    if(x<m.l||x>m.l+pw){hide();return}const t=(x-m.l)/pw*D.final;\n    const cur=document.getElementById("cur_"+ch.svg);cur.setAttribute("x1",x);cur.setAttribute("x2",x);cur.style.display="";\n    let tip="<b>"+fm(t)+"</b>";\n    ch.S.forEach(s=>{if(!s.on)return;let bi=-1,bd=1e9;ch.x.forEach((tt,j)=>{const dd=Math.abs(tt-t);if(dd<bd&&s.v[j]!==null&&s.v[j]!==undefined){bd=dd;bi=j}});\n      if(bi>=0)tip+=\'<br><span style="color:\'+s.c+\'">&#9632;</span> \'+s.n+": "+ch.fmt(s.v[bi])});\n    const tp=document.getElementById("tip");tp.innerHTML=tip;tp.style.display="block";tp.style.left=Math.min(e.clientX+14,innerWidth-tp.offsetWidth-8)+"px";tp.style.top=(e.clientY+14)+"px"};\n  svg.onmouseleave=hide;\n}\nfunction hide(){document.getElementById("tip").style.display="none";document.querySelectorAll("line[id^=cur_]").forEach(l=>l.style.display="none")}\nfunction legend(ch){const el=document.getElementById(ch.leg);el.innerHTML="";\n  ch.S.forEach(s=>{const sp=document.createElement("span");if(!s.on)sp.className="off";\n    sp.innerHTML=\'<i style="background:\'+s.c+\'"></i>\'+s.n+(s.f!==undefined?\' <b>\'+nf(s.f)+\'</b>\':\'\');\n    sp.onclick=()=>{s.on=!s.on;legend(ch);draw(ch)};el.appendChild(sp)})}\nfunction all(){charts.forEach(c=>{legend(c);draw(c)})}\naddEventListener("resize",()=>charts.forEach(draw));all();\n</script></body></html>\n'
+HTML_TEMPLATE = '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Gujaboss fight</title>\n<style>\n:root{--bg:#0a0a0a;--card:#121212;--gold:#ffd966;--dim:#b0a070;--line:#2a2a2a;--text:#e8e8e8}\n*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 "Segoe UI",system-ui,sans-serif;padding:16px}\nh1{margin:0 0 4px;color:var(--gold);font-size:24px}h2{margin:0 0 8px;color:var(--gold);font-size:16px}\n.sub{color:#d8d8d8;margin-bottom:14px}.card{background:var(--card);border:1px solid #5a4a1a;border-radius:6px;padding:12px;margin-bottom:14px;position:relative}\n.leg{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:8px}.leg span{cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px}\n.leg i{display:inline-block;width:22px;height:4px;border-radius:2px}.leg .off{opacity:.35;text-decoration:line-through}.leg b{color:var(--dim);font-weight:400}\nsvg{width:100%;display:block}text{fill:var(--dim);font-size:12px}\n#tip{position:fixed;pointer-events:none;background:#000d;border:1px solid #5a4a1a;border-radius:4px;padding:6px 8px;font-size:12px;display:none;white-space:nowrap;z-index:9}\n</style></head><body>\n<h1>Gujaboss fight</h1><div class="sub" id="sub"></div>\n<div class="card"><h2>HP % and Qi %</h2><div class="leg" id="leg1"></div><svg id="c1"></svg></div>\n<div class="card"><h2>DPS (damage so far / time)</h2><div class="leg" id="leg2"></div><svg id="c2"></svg></div>\n<div id="tip"></div>\n<script>\nconst D=__DATA__;\nconst PAL=__PAL__;\nconst fm=t=>Math.floor(t/60)+":"+String(Math.floor(t%60)).padStart(2,"0");\nconst nf=v=>(v===null||v===undefined)?"\\u2014":Math.round(v).toLocaleString("en-US");\ndocument.getElementById("sub").textContent=D.when+"  |  duration "+fm(D.final)+"  |  team DPS "+nf(D.team_final);\nconst S1=[{n:"HP %",c:D.hp_color,v:D.hp,w:2.2,on:true},{n:"Qi %",c:D.qi_color,v:D.qi,w:2.2,on:true}];\nconst S2=[{n:"Team",c:"#ffffff",v:D.team,w:3.4,on:true,f:D.team_final}].concat(D.members.map((m,i)=>({n:m.name,c:PAL[i%PAL.length],v:m.dps,w:2.2,on:true,f:m.final})));\nconst charts=[{svg:"c1",leg:"leg1",x:D.t,S:S1,fixed:100,fmt:v=>v.toFixed(1)+"%",tick:v=>v+"%"},\n              {svg:"c2",leg:"leg2",x:D.dt,S:S2,fixed:0,fmt:nf,tick:nf}];\nfunction ticks(max){if(max===100)return[0,25,50,75,100];const o=[];const m=Math.pow(10,Math.floor(Math.log10(max)));let st=m;for(const k of [1,2,2.5,5,10]){if(max/(k*m)<=5){st=k*m;break}}for(let v=0;v<=max+1e-9;v+=st)o.push(v);return o}\nfunction ttick(f){for(const s of [5,10,15,30,60,120,300,600,1200,3600])if(f/s<=10){const o=[];for(let t=0;t<=f;t+=s)o.push(t);return o}return[0]}\nfunction draw(ch){\n  const svg=document.getElementById(ch.svg),W=Math.max(svg.parentNode.clientWidth-24,500),H=ch.fixed?280:340;\n  const m={l:70,r:16,t:10,b:28},pw=W-m.l-m.r,ph=H-m.t-m.b;\n  let ymax=ch.fixed;if(!ymax){let mx=0;ch.S.forEach(s=>{if(s.on)s.v.forEach(v=>{if(v>mx)mx=v})});ymax=Math.max(mx*1.08,1)}\n  const X=t=>m.l+Math.min(t/D.final,1)*pw,Y=v=>m.t+ph-(v/ymax)*ph;\n  let h=\'<rect x="\'+m.l+\'" y="\'+m.t+\'" width="\'+pw+\'" height="\'+ph+\'" fill="#121212" stroke="#2a2a2a"/>\';\n  ticks(ymax).forEach(v=>{h+=\'<line x1="\'+m.l+\'" x2="\'+(m.l+pw)+\'" y1="\'+Y(v)+\'" y2="\'+Y(v)+\'" stroke="#2a2a2a"/><text x="\'+(m.l-8)+\'" y="\'+(Y(v)+4)+\'" text-anchor="end">\'+ch.tick(v)+\'</text>\'});\n  ttick(D.final).forEach(t=>{h+=\'<line x1="\'+X(t)+\'" x2="\'+X(t)+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#1d1d1d"/><text x="\'+X(t)+\'" y="\'+(H-8)+\'" text-anchor="middle">\'+fm(t)+\'</text>\'});\n  for(let i=ch.S.length-1;i>=0;i--){const s=ch.S[i];if(!s.on)continue;let d="",pen=false;\n    s.v.forEach((v,j)=>{if(v===null||v===undefined){pen=false;return}d+=(pen?"L":"M")+X(ch.x[j]).toFixed(1)+" "+Y(v).toFixed(1);pen=true});\n    h+=\'<path d="\'+d+\'" fill="none" stroke="\'+s.c+\'" stroke-width="\'+s.w+\'" stroke-linejoin="round"/>\'}\n  h+=\'<line id="cur_\'+ch.svg+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#ffd966" stroke-opacity=".5" style="display:none"/>\';\n  svg.setAttribute("viewBox","0 0 "+W+" "+H);svg.setAttribute("height",H);svg.innerHTML=h;\n  svg.onmousemove=e=>{const r=svg.getBoundingClientRect(),x=(e.clientX-r.left)*(W/r.width);\n    if(x<m.l||x>m.l+pw){hide();return}const t=(x-m.l)/pw*D.final;\n    const cur=document.getElementById("cur_"+ch.svg);cur.setAttribute("x1",x);cur.setAttribute("x2",x);cur.style.display="";\n    let tip="<b>"+fm(t)+"</b>";\n    ch.S.forEach(s=>{if(!s.on)return;let bi=-1,bd=1e9;ch.x.forEach((tt,j)=>{const dd=Math.abs(tt-t);if(dd<bd&&s.v[j]!==null&&s.v[j]!==undefined){bd=dd;bi=j}});\n      if(bi>=0)tip+=\'<br><span style="color:\'+s.c+\'">&#9632;</span> \'+s.n+": "+ch.fmt(s.v[bi])});\n    const tp=document.getElementById("tip");tp.innerHTML=tip;tp.style.display="block";tp.style.left=Math.min(e.clientX+14,innerWidth-tp.offsetWidth-8)+"px";tp.style.top=(e.clientY+14)+"px"};\n  svg.onmouseleave=hide;\n}\nfunction hide(){document.getElementById("tip").style.display="none";document.querySelectorAll("line[id^=cur_]").forEach(l=>l.style.display="none")}\nfunction legend(ch){const el=document.getElementById(ch.leg);el.innerHTML="";\n  ch.S.forEach(s=>{const sp=document.createElement("span");if(!s.on)sp.className="off";\n    sp.innerHTML=\'<i style="background:\'+s.c+\'"></i>\'+s.n+(s.f!==undefined?\' <b>\'+nf(s.f)+\'</b>\':\'\');\n    sp.onclick=()=>{s.on=!s.on;legend(ch);draw(ch)};el.appendChild(sp)})}\nfunction all(){charts.forEach(c=>{legend(c);draw(c)})}\naddEventListener("resize",()=>charts.forEach(draw));all();\n</script></body></html>\n'
 
 def write_fight_html(path, data):
     payload = json.dumps(data, ensure_ascii=False).replace('</', '<\\/')
@@ -749,9 +774,9 @@ class OcrWorker(threading.Thread):
         self.error = ''
         self.missing = False
 
-    def submit(self, kind, img, ts):
+    def submit(self, kind, img, ts, fid=None):
         try:
-            self.jobs.put_nowait((kind, img, ts))
+            self.jobs.put_nowait((kind, img, ts, fid))
             return True
         except queue.Full:
             return False
@@ -781,12 +806,12 @@ class OcrWorker(threading.Thread):
             job = self.jobs.get()
             if job is None:
                 return
-            kind, img, ts = job
+            kind, img, ts, fid = job
             try:
                 lines = ocr_lines(engine, img)
             except Exception:
                 lines = []
-            self.out.put((kind, ts, lines))
+            self.out.put((kind, ts, lines, fid))
 
 class DragText:
 
@@ -921,18 +946,12 @@ class App:
         self.team_slots = []
         self.slot_seq = 0
         self.team_reads = 0
-        self.dmg = {}
-        self.dmg_rej = {}
-        self.dmg_t = {}
-        self.dmg_trunc = set()
-        self.dmg_raw = {}
+        self.fight_seq = 0
+        self.pending_recs = {}
+        self.status_until = 0.0
         self.rec = None
         self.rec_last = 0.0
         self.done_at = 0.0
-        self.dps = {}
-        self.key_slot = {}
-        self.team_dps = None
-        self.dps_frozen = False
         self.run_started = 0.0
         self.last_dmg_job = 0.0
         self.last_team_job = 0.0
@@ -1302,6 +1321,22 @@ class App:
         self.save_job = self.root.after(300, lambda: save_config(self.cfg))
 
     def quit(self):
+        recs = {}
+        for rec in list(self.pending_recs.values()) + ([self.rec] if self.rec else []):
+            if rec.get('pending_save'):
+                recs[rec['id']] = rec
+        self.ocr_drain()
+        stop_at = time.monotonic() + QUIT_WAIT
+        while isinstance(self.ocr, threading.Thread) and self.ocr.is_alive() and any((r['in_flight'] > 0 for r in recs.values())) and time.monotonic() < stop_at:
+            time.sleep(0.02)
+            self.ocr_drain()
+        now = time.perf_counter()
+        for rec in recs.values():
+            rec['pending_save'] = False
+            rec['stop_save_at'] = None
+            rec['finalized'] = rec['final'] is not None
+            self.pending_recs.pop(rec['id'], None)
+            self.write_fight(rec, rec['final'] if rec['final'] is not None else max(now - rec['t0'], 0.1), now)
         save_config(self.cfg)
         if self.ocr is not None:
             try:
@@ -1421,15 +1456,14 @@ class App:
         except Exception:
             pass
 
-    def reset_timer(self):
-        self.rec_abort()
+    def reset_timer(self, now=None):
+        self.close_rec(time.perf_counter() if now is None else now)
         self.tstate = 'idle'
         self.final = 0.0
         self.zero_since = None
         self.icon_hits = 0
         self.icon_gone_since = None
         self.need_absent = True
-        self.dps_clear()
 
     def on_timer_toggle(self):
         self.setv('timer_on', bool(self.timer_on.get()))
@@ -1494,7 +1528,7 @@ class App:
             return
         while True:
             try:
-                kind, ts, lines = w.out.get_nowait()
+                kind, ts, lines, fid = w.out.get_nowait()
             except queue.Empty:
                 break
             if kind == 'team':
@@ -1518,7 +1552,11 @@ class App:
                                 self.name_onset = ts
                         break
             else:
-                self.on_dmg(lines, ts)
+                if fid is not None:
+                    target = self.find_rec(fid)
+                    if target is not None:
+                        target['in_flight'] = max(0, target['in_flight'] - 1)
+                self.on_dmg(lines, ts, fid)
 
     def name_scan(self, now):
         if not self.ocr_enabled:
@@ -1555,16 +1593,32 @@ class App:
     def icon_ready(self):
         return bool(self.cfg.get('icon')) and bool(self.templates)
 
-    def finish_timer(self, end):
-        self.final = end - self.t0
-        if self.rec is not None:
-            self.rec['final'] = self.final
-        self.done_at = time.perf_counter()
+    def finish_timer(self, end, now=None):
+        now = time.perf_counter() if now is None else now
+        self.final = max(float(end) - self.t0, 0.0)
+        self.done_at = now
         self.tstate = 'done'
         self.need_absent = True
         self.icon_hits = 0
         self.icon_gone_since = None
         self.zero_since = None
+        rec = self.rec
+        if rec is not None:
+            rec['final'] = self.final
+            rec['done_at'] = now
+            rec['stop_save_at'] = None
+            self.freeze_dps(rec)
+            if self.can_read_dmg() or rec['in_flight'] > 0:
+                rec['read_until'] = now + DONE_READ if self.can_read_dmg() else now
+                rec['wait_until'] = rec['read_until'] + FINALIZE_GRACE
+                rec['finalized'] = False
+                self.pending_recs[rec['id']] = rec
+            else:
+                rec['read_until'] = rec['wait_until'] = now
+                rec['finalized'] = True
+                if rec['pending_save']:
+                    rec['pending_save'] = False
+                    self.write_fight(rec, rec['final'], now)
 
     def timer_step(self, now):
         if not self.cfg['timer_on']:
@@ -1575,15 +1629,15 @@ class App:
             if self.frame_no % 2 == 0:
                 self.scan_icon(now)
             if not self.need_absent and self.icon_hits >= 2:
+                self.close_rec(now)
                 self.t0 = self.icon_first - float(self.cfg['pre_count'])
                 self.tstate = 'run'
                 self.hp_seen = False
                 self.zero_since = None
                 self.icon_last = now
-                self.dps_clear()
                 self.last_team_job = 0.0
                 self.run_started = now
-                self.rec_start()
+                self.rec_start(now)
         if self.tstate == 'run':
             st = self.bar_state
             if st in ('fill', 'empty'):
@@ -1597,13 +1651,13 @@ class App:
             if self.hp_seen:
                 if self.cfg['stop_gone_on'] and st == 'gone' and (self.gone_since is not None):
                     if now - self.gone_since >= STOP_CONFIRM and icon_absent:
-                        self.finish_timer(self.gone_since)
+                        self.finish_timer(self.gone_since, now)
                 elif self.cfg['stop_zero_on'] and st == 'empty' and (self.hp_fill_last <= HP_ZERO_MAX):
                     if self.zero_since is None:
                         self.zero_since = self.state_t
                     if now - self.zero_since >= float(self.cfg['stop_delay']):
                         end = self.zero_since if self.cfg['stop_at_zero'] else now
-                        self.finish_timer(end)
+                        self.finish_timer(end, now)
                 elif st != 'empty':
                     self.zero_since = None
         if self.tstate == 'run':
@@ -1680,36 +1734,56 @@ class App:
     def tb_release(self, e):
         self.setv('team_box_pos', [self.tbox.winfo_x(), self.tbox.winfo_y()])
 
-    def dps_clear(self):
-        self.dmg_raw = {}
-        self.dmg = {}
-        self.dmg_rej = {}
-        self.dmg_t = {}
-        self.dmg_trunc = set()
-        self.dps = {}
-        self.key_slot = {}
-        self.team_dps = None
-        self.dps_frozen = False
+    def set_status(self, msg, now=None):
+        self.status.set(msg)
+        self.status_until = (time.perf_counter() if now is None else now) + STATUS_HOLD
 
-    def freeze_dps(self):
-        t = max(self.final, 1.0)
-        if self.dmg:
-            self.dps = {k: v / t for k, v in self.dmg.items()}
-            self.team_dps = sum(self.dmg.values()) / t
-            self.rec_dps(t)
-        self.dps_frozen = True
+    def can_read_dmg(self):
+        return bool(self.ocr_enabled and (self.cfg.get('dps_on') or self.cfg.get('team_box_on')) and self.cfg.get('dmg_area') and not (self.ocr and self.ocr.error))
 
-    def display_name(self, key):
-        sid = self.key_slot.get(key)
+    def stop_pending(self):
+        r = self.rec
+        return (self.tstate == 'run' and r is not None and self.hp_seen and bool(self.cfg.get('stop_gone_on'))
+                and self.bar_state == 'gone' and self.gone_since is not None and self.gone_since >= r['run_started'])
+
+    def find_rec(self, fid):
+        if fid is None or (self.rec is not None and self.rec['id'] == fid):
+            return self.rec
+        return self.pending_recs.get(fid)
+
+    def freeze_dps(self, rec=None):
+        rec = self.rec if rec is None else rec
+        if rec is None:
+            return
+        dur = rec['final'] if rec['final'] is not None else self.final
+        t = max(float(dur), 1.0)
+        if rec['dmg']:
+            rec['dps'] = {k: v / t for k, v in rec['dmg'].items()}
+            rec['team_dps'] = sum(rec['dmg'].values()) / t
+            self.rec_dps(dur, rec, True)
+
+    def display_name(self, rec, key):
+        sid = rec['key_slot'].get(key)
         for sl in self.team_slots:
             if sl['id'] == sid and sl.get('raws'):
                 good = [x for x in sl['raws'] if x]
                 if good:
                     return Counter(good).most_common(1)[0][0]
-        return clean_name(self.dmg_raw.get(key, '')) or key
+        return clean_name(rec['dmg_raw'].get(key, '')) or key
 
-    def rec_start(self):
-        self.rec = {'wall': time.time(), 's': [], 'd': [], 'names': {}, 'final': None}
+    def rec_start(self, now=None):
+        now = time.perf_counter() if now is None else now
+        self.fight_seq += 1
+        self.rec = {
+            'id': self.fight_seq, 'wall': time.time(), 't0': self.t0,
+            'run_started': self.run_started or now,
+            's': [], 'd': [], 'names': {}, 'final': None, 'final_dps': None,
+            'done_at': None, 'read_until': None, 'wait_until': None,
+            'finalized': False, 'pending_save': False, 'stop_save_at': None,
+            'folder': None, 'in_flight': 0,
+            'dmg': {}, 'dmg_rej': {}, 'dmg_t': {}, 'dmg_trunc': set(),
+            'dmg_raw': {}, 'dps': {}, 'key_slot': {}, 'team_dps': None,
+        }
         self.rec_last = 0.0
 
     def rec_sample(self, now):
@@ -1720,58 +1794,114 @@ class App:
         self.rec_last = now
         hp = round(self.last_pct['hp'], 1) if self.cfg.get('hp') and 'hp' in self.last_pct else None
         qi = round(self.last_pct['qi'], 1) if self.cfg.get('qi') and 'qi' in self.last_pct else None
-        self.rec['s'].append((round(now - self.t0, 2), hp, qi))
+        self.rec['s'].append((max(0.0, float(now - self.t0)), hp, qi))
 
-    def rec_dps(self, t):
-        if self.rec is None or not self.dps:
+    def rec_dps(self, t, rec=None, is_final=False):
+        rec = self.rec if rec is None else rec
+        if rec is None or not rec['dps']:
             return
-        per = {k: float(v) for k, v in self.dps.items()}
+        per = {k: float(v) for k, v in rec['dps'].items()}
         for k in per:
-            self.rec['names'][k] = self.display_name(k)
-        item = (round(float(t), 2), float(self.team_dps or 0.0), per)
-        d = self.rec['d']
-        if d and d[-1][0] >= item[0]:
-            d[-1] = item
-        elif len(d) < 40000:
+            rec['names'][k] = self.display_name(rec, k)
+        item = (max(0.0, float(t)), float(rec['team_dps'] or 0.0), per)
+        if is_final:
+            rec['final_dps'] = item
+            return
+        d = rec['d']
+        while d and d[-1][0] >= item[0]:
+            d.pop()
+        if len(d) < 40000:
             d.append(item)
 
-    def rec_abort(self):
-        r = self.rec
-        if r is not None and r['final'] is None and (self.tstate == 'run'):
-            ts = [x[0] for x in r['s']] + [x[0] for x in r['d']]
-            r['final'] = max(ts) if ts else 0.0
+    def close_rec(self, now):
+        old = self.rec
+        if old is None:
+            return
+        if old['final'] is None and self.tstate == 'run':
+            ts = [x[0] for x in old['s']] + [x[0] for x in old['d']]
+            old['final'] = max(ts) if ts else max(now - old['t0'], 0.0)
+            old['done_at'] = now
+            self.freeze_dps(old)
+        old['read_until'] = min(old['read_until'], now) if old['read_until'] is not None else now
+        if old['pending_save'] and old['in_flight'] > 0 and not old['finalized']:
+            old['wait_until'] = min(old['wait_until'], now + FINALIZE_GRACE) if old['wait_until'] is not None else now + FINALIZE_GRACE
+            self.pending_recs[old['id']] = old
+            return
+        old['finalized'] = True
+        self.pending_recs.pop(old['id'], None)
+        if old['pending_save']:
+            old['pending_save'] = False
+            old['stop_save_at'] = None
+            self.write_fight(old, old['final'], now)
 
-    def save_fight(self):
-        rec = self.rec
+    def write_fight(self, rec, final, now):
         root = os.path.join(APP_DIR, 'Fights')
         try:
-            os.makedirs(root, exist_ok=True)
-        except Exception:
-            log_error('make Fights folder')
-            self.status.set('Could not create the Fights folder next to the program.')
-            return
-        if rec is None or len(rec['s']) < 2:
-            self.status.set('Nothing to save: no fight recorded yet (the timer has not started a fight).')
-            return
-        if rec['final'] is not None:
-            final = rec['final']
-        elif self.tstate == 'run':
-            final = time.perf_counter() - self.t0
-        else:
-            final = rec['s'][-1][0]
-        try:
             data = build_fight_data(rec, final, self.cfg['hp_text'], self.cfg['qi_text'])
-            stamp = time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(rec['wall']))
-            folder = os.path.join(root, stamp)
+            folder = rec.get('folder')
+            if not folder:
+                stamp = time.strftime('%Y-%m-%d_%H-%M-%S', time.localtime(rec['wall']))
+                folder, n = (os.path.join(root, stamp), 2)
+                while os.path.exists(folder):
+                    folder, n = (os.path.join(root, f'{stamp}_{n}'), n + 1)
+                rec['folder'] = folder
             os.makedirs(folder, exist_ok=True)
             base = os.path.join(folder, 'fight')
             write_fight_csv(base + '.csv', data)
             write_fight_html(base + '.html', data)
             render_fight_png(base + '.png', data)
-            self.status.set(f'Saved to Fights/{stamp} (png, html, csv)')
+            self.set_status(f'Saved to Fights/{os.path.basename(folder)} (png, html, csv)', now)
         except Exception as e:
             log_error('save fight')
-            self.status.set(f'Could not save the fight: {str(e)[:60]}')
+            self.set_status(f'Could not save the fight: {str(e)[:60]}', now)
+
+    def finalize_tick(self, now=None):
+        now = time.perf_counter() if now is None else now
+        cur = self.rec
+        if cur is not None and cur['pending_save'] and cur['final'] is None:
+            t_save = cur['stop_save_at']
+            stuck = t_save is not None and ((self.icon_ready() and self.icon_last - t_save >= STOP_CONFIRM) or now - t_save >= STOP_CONFIRM * 2 + 0.5)
+            if self.tstate != 'run' or not self.stop_pending() or stuck:
+                cur['pending_save'] = False
+                cur['stop_save_at'] = None
+                self.write_fight(cur, max(now - cur['t0'], 0.1), now)
+        for fid, rec in list(self.pending_recs.items()):
+            if rec is self.rec and not self.can_read_dmg():
+                rec['read_until'] = min(rec['read_until'], now) if rec['read_until'] is not None else now
+                rec['wait_until'] = min(rec['wait_until'], now + FINALIZE_GRACE) if rec['wait_until'] is not None else now + FINALIZE_GRACE
+            if (rec['read_until'] is not None and now > rec['read_until'] and rec['in_flight'] <= 0) or (rec['wait_until'] is not None and now >= rec['wait_until']):
+                rec['finalized'] = True
+                self.pending_recs.pop(fid, None)
+                if rec['pending_save']:
+                    rec['pending_save'] = False
+                    rec['stop_save_at'] = None
+                    self.write_fight(rec, rec['final'], now)
+
+    def save_fight(self, now=None):
+        now = time.perf_counter() if now is None else now
+        rec = self.rec
+        if rec is None or len(rec['s']) < 2:
+            self.set_status('Nothing to save: no fight recorded yet (the timer has not started a fight).', now)
+            return
+        if rec['final'] is not None:
+            if not rec['finalized']:
+                rec['pending_save'] = True
+                self.pending_recs[rec['id']] = rec
+                self.status.set('Finalizing damage…')
+                self.finalize_tick(now)
+                return
+            final = rec['final']
+        elif self.tstate == 'run':
+            if self.stop_pending() and self.can_read_dmg():
+                rec['pending_save'] = True
+                if rec['stop_save_at'] is None:
+                    rec['stop_save_at'] = now
+                self.status.set('Finalizing damage…')
+                return
+            final = max(now - rec['t0'], 0.1)
+        else:
+            final = rec['s'][-1][0]
+        self.write_fight(rec, final, now)
 
     def team_names(self):
         out = []
@@ -1821,14 +1951,15 @@ class App:
         self.team_slots.sort(key=lambda s: s['y'])
         self.dps_info = f'Names read: {len(self.team_slots)}'
 
-    def canon(self, dkey, trunc=False, used=()):
-        if dkey in self.dmg and dkey not in used:
+    def canon(self, rec, dkey, trunc=False, used=()):
+        dmg, dmg_trunc = (rec['dmg'], rec['dmg_trunc'])
+        if dkey in dmg and dkey not in used:
             return dkey
         best, bs = (None, 0.0)
-        for k in self.dmg:
+        for k in dmg:
             if k in used:
                 continue
-            if trunc or k in self.dmg_trunc:
+            if trunc or k in dmg_trunc:
                 n = min(len(k), len(dkey))
                 if n < 2:
                     continue
@@ -1838,71 +1969,81 @@ class App:
             if sc >= need and sc > bs:
                 best, bs = (k, sc)
         if best is None and len(dkey) >= 4:
-            part = [k for k in self.dmg if k not in used and min(len(k), len(dkey)) >= 4 and (k.startswith(dkey) or dkey.startswith(k))]
+            part = [k for k in dmg if k not in used and min(len(k), len(dkey)) >= 4 and (k.startswith(dkey) or dkey.startswith(k))]
             if len(part) == 1:
                 return part[0]
         return best if best is not None else dkey
 
-    def accept_damage(self, key, val, ts):
-        prev = self.dmg.get(key)
+    def accept_damage(self, rec, key, val, ts, is_final=False):
+        dmg, dmg_t, dmg_rej = (rec['dmg'], rec['dmg_t'], rec['dmg_rej'])
+        prev = dmg.get(key)
         if prev is None:
-            self.dmg[key] = val
-            self.dmg_t[key] = ts
+            dmg[key] = val
+            dmg_t[key] = ts
             return
-        dt = min(max(ts - self.dmg_t.get(key, ts), 1.0), 2.0)
+        if is_final and val < prev:
+            return
+        dt = min(max(ts - dmg_t.get(key, ts), 1.0), 2.0)
         cap = prev + max(prev * 0.6, 80000) * dt
         if prev <= val <= cap:
-            self.dmg[key] = val
-            self.dmg_t[key] = ts
-            self.dmg_rej.pop(key, None)
+            dmg[key] = val
+            dmg_t[key] = ts
+            dmg_rej.pop(key, None)
             return
-        pend = self.dmg_rej.get(key, [])
+        pend = dmg_rej.get(key, [])
         if pend and pend[-1] <= val <= pend[-1] + max(pend[-1] * 0.6, 80000) * 3:
             pend = pend + [val]
         else:
             pend = [val]
-        self.dmg_rej[key] = pend
+        dmg_rej[key] = pend
         if len(pend) >= 3:
-            self.dmg[key] = val
-            self.dmg_t[key] = ts
-            self.dmg_rej.pop(key, None)
+            dmg[key] = val
+            dmg_t[key] = ts
+            dmg_rej.pop(key, None)
 
-    def on_dmg(self, lines, ts):
-        if ts < self.run_started:
+    def on_dmg(self, lines, ts, fight_id=None):
+        rec = self.find_rec(fight_id)
+        if rec is None or ts < rec['run_started']:
             return
-        final = False
-        if self.tstate == 'done' and ts <= self.done_at + DONE_READ:
-            final = True
-        elif self.tstate != 'run':
-            return
+        if rec['final'] is not None:
+            if rec['finalized'] or rec['read_until'] is None or ts > rec['read_until']:
+                return
+            is_final = True
+        else:
+            if rec is not self.rec or self.tstate != 'run':
+                return
+            is_final = False
         rows = parse_damage_rows(lines)
         assign = match_names(self.team_names(), [(r['key'], r['trunc']) for r in rows])
         used, keys = (set(), [])
         for r in rows:
-            k = self.canon(r['key'], r['trunc'], used)
+            k = self.canon(rec, r['key'], r['trunc'], used)
             used.add(k)
             if r['trunc']:
-                self.dmg_trunc.add(k)
-            if not r['trunc'] or k not in self.dmg_raw:
-                self.dmg_raw[k] = r['raw']
-            self.accept_damage(k, r['value'], ts)
+                rec['dmg_trunc'].add(k)
+            if not r['trunc'] or k not in rec['dmg_raw']:
+                rec['dmg_raw'][k] = r['raw']
+            self.accept_damage(rec, k, r['value'], ts, is_final)
             keys.append(k)
         new = {keys[i]: sid for i, sid in assign.items()}
         variants = dict(self.team_names())
-        for k, sid in self.key_slot.items():
+        for k, sid in rec['key_slot'].items():
             if k in new or sid in new.values() or sid not in variants:
                 continue
-            if name_score(k, k in self.dmg_trunc, variants[sid]) >= 0.6:
+            if name_score(k, k in rec['dmg_trunc'], variants[sid]) >= 0.6:
                 new[k] = sid
-        self.key_slot = new
-        elapsed = max(self.final, 1.0) if final else ts - self.t0
-        if elapsed >= 1.0 and self.dmg:
-            self.dps = {k: v / elapsed for k, v in self.dmg.items()}
-            self.team_dps = sum(self.dmg.values()) / elapsed
-            self.rec_dps(max(self.final, 1.0) if final else elapsed)
-        self.dps_info = f'Damage rows: {len(rows)}, matched: {len(assign)}'
+        rec['key_slot'] = new
+        elapsed = max(float(rec['final']), 1.0) if is_final else float(ts) - rec['t0']
+        if elapsed >= 1.0 and rec['dmg']:
+            rec['dps'] = {k: v / elapsed for k, v in rec['dmg'].items()}
+            rec['team_dps'] = sum(rec['dmg'].values()) / elapsed
+            self.rec_dps(rec['final'] if is_final else elapsed, rec, is_final)
+        if rec is self.rec:
+            self.dps_info = f'Damage rows: {len(rows)}, matched: {len(assign)}'
 
     def dps_tick(self, now):
+        self.ocr_drain()
+        self.finalize_tick(now)
         want_box = bool(self.cfg.get('team_box_on')) and (not self.hidden or self.box_preview.get())
         if want_box != self.tbox_shown:
             self.tbox_shown = want_box
@@ -1912,14 +2053,10 @@ class App:
                 self.tbox.lift()
             else:
                 self.tbox.withdraw()
-        val = '—'
-        if self.team_dps is not None and self.tstate in ('run', 'done'):
-            val = f'{int(self.team_dps):,}'
+        val = fmt_dps(self.rec['team_dps']) if self.rec is not None and self.tstate in ('run', 'done') else '—'
         if val != self.tb_last:
             self.tb_val.configure(text=val)
             self.tb_last = val
-        if self.tstate == 'done' and (not self.dps_frozen):
-            self.freeze_dps()
         if not (self.cfg.get('dps_on') or self.cfg.get('team_box_on')):
             if self.dps_msg.get():
                 self.dps_msg.set('')
@@ -1953,9 +2090,10 @@ class App:
         if not w.ready:
             return
         running = self.tstate == 'run'
-        reading = running or (self.tstate == 'done' and now - self.done_at <= DONE_READ)
-        if reading and self.cfg.get('dmg_area') and (now - self.last_dmg_job >= OCR_DMG_EVERY) and (w.jobs.qsize() < 2):
-            if w.submit('dmg', self.grab(self.cfg['dmg_area']), now):
+        reading = running or (self.tstate == 'done' and self.rec is not None and (not self.rec['finalized']) and (self.rec['read_until'] is not None) and (now <= self.rec['read_until']))
+        if reading and self.rec is not None and self.cfg.get('dmg_area') and (now - self.last_dmg_job >= OCR_DMG_EVERY) and (w.jobs.qsize() < 2):
+            if w.submit('dmg', self.grab(self.cfg['dmg_area']), now, self.rec['id']):
+                self.rec['in_flight'] += 1
                 self.last_dmg_job = now
         if self.cfg.get('dps_on') and self.cfg.get('team_area'):
             every = OCR_TEAM_EVERY if running else OCR_TEAM_IDLE
@@ -1968,22 +2106,20 @@ class App:
                     self.last_team_job = now
                     self.same['team'] = (img, now, False)
         self.ocr_drain()
+        self.finalize_tick(now)
 
     def draw_dps(self):
         if not (self.cfg.get('dps_on') and self.show.get() and (not self.hidden) and (self.tstate in ('run', 'done'))):
             return
         ta = self.cfg.get('team_area')
-        if not ta or not self.dps:
+        if not ta or self.rec is None or not self.rec['dps']:
             return
-        by_slot = {}
-        for k, sid in self.key_slot.items():
-            if k in self.dps:
-                by_slot[sid] = self.dps[k]
+        by_slot = {sid: self.rec['dps'][k] for k, sid in self.rec['key_slot'].items() if k in self.rec['dps']}
         for s in self.team_slots:
             d = by_slot.get(s['id'])
             if d is None:
                 continue
-            self.draw_dps_text(ta['x'] + s['x1'] + 12, ta['y'] + s['y'], f'{int(d):,}')
+            self.draw_dps_text(ta['x'] + s['x1'] + 12, ta['y'] + s['y'], fmt_dps(d))
 
     def draw_dps_text(self, x, y, text):
         size = max(8, min(60, int(self.cfg.get('my_size', 14))))
@@ -2155,11 +2291,10 @@ class App:
             self.rec_sample(now)
         except Exception:
             log_error('record')
-        hide = self.cfg.get('auto_hide', True) and has_hp and (self.bar_state == 'gone') and (self.gone_since is not None) and (now - self.gone_since >= float(self.cfg.get('hide_after', 5.0)))
-        if hide and (not self.hidden) and (self.tstate != 'run'):
-            self.dps_clear()
+        finalizing = self.rec is not None and self.tstate == 'done' and (not self.rec['finalized'])
+        hide = self.cfg.get('auto_hide', True) and has_hp and (self.bar_state == 'gone') and (self.gone_since is not None) and (now - self.gone_since >= float(self.cfg.get('hide_after', 5.0))) and (not finalizing)
         if hide and (not self.hidden) and (self.tstate == 'done'):
-            self.reset_timer()
+            self.reset_timer(now)
             text = None
         self.hidden = hide
         parts = []
@@ -2174,9 +2309,6 @@ class App:
                 self.dtext[key].update(f'{pct:.1f}%', color, self.cfg['font_size'], r['x'] + r['w'] // 2, r['y'] + r['h'] // 2)
             else:
                 self.dtext[key].update(None, color, 0, 0, 0)
-        if parts:
-            note = {'shield': '  (shield phase)', 'gone': '  (bar not visible)'}.get(self.bar_state, '') if has_hp else ''
-            self.status.set('  |  '.join(parts) + note)
         if text and self.show.get() and (not self.hidden):
             regs = [self.cfg[k] for k in ('hp', 'qi') if self.cfg.get(k)]
             if regs:
@@ -2193,6 +2325,11 @@ class App:
         except Exception:
             log_error('dps')
             self.dps_msg.set('DPS error (see gujaboss_error.log)')
+        if (self.rec and self.rec['pending_save']) or any(r['pending_save'] for r in self.pending_recs.values()):
+            self.status.set('Finalizing damage…')
+        elif parts and now >= self.status_until:
+            note = {'shield': '  (shield phase)', 'gone': '  (bar not visible)'}.get(self.bar_state, '') if has_hp else ''
+            self.status.set('  |  '.join(parts) + note)
         return False
 
     def run(self):
