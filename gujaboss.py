@@ -1686,12 +1686,15 @@ class HudWorker(threading.Thread):
                         payload['reval'] = True
                         self._put('bars', payload)
                         self.bar_acq.reset()
+                        self.icon_hist.clear()
             elif last_prop is not None:
                 bars_active = last_prop
         if bars_active is None and st.get('bars'):
             hb, qb = st['bars']
             bars_active = ((hb[0] - ox, hb[1] - oy, hb[2], hb[3]), (qb[0] - ox, qb[1] - oy, qb[2], qb[3]))
-        if 'icon' in need and bars_active is not None:
+        if 'icon' not in need:
+            self.icon_hist.clear()
+        elif bars_active is not None:
             ic = hud_find_icon(active, bars_active, st.get('template_red'))
             self.icon_hist.append(ic)
             st_ic = self._stable(self.icon_hist, 'type', s)
@@ -1708,6 +1711,8 @@ class HudWorker(threading.Thread):
                 crop = frame[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].copy()
                 if crop.size:
                     self._put('team_prop', {'box': box, 'rows': tm['rows'], 'pitch': tm['pitch'], 'bar_ys': tm['bar_ys'], 'needs_ocr': tm['needs_ocr'], 'stable3': stable3, 'crop': crop, 'scale': s, 'excl': excl_client, 'res': res, 'mon': mon_t, 'gen': gen})
+        else:
+            self.team_hist.clear()
         if 'dmg_area' in need and st.get('ocr_ready'):
             px, py = (max(0, aw - round(0.463 * s)), round(0.07 * s))
             patch = active[py:min(ah, round(0.613 * s)), px:, :3].copy()
@@ -1815,15 +1820,17 @@ class DragText:
         res = f"{int(m['width'])}x{int(m['height'])}"
         lp = self.app.cfg.get('layout_pos')
         lpos = lp.get(res) if isinstance(lp, dict) else None
-        pos = lpos.get('pos_' + self.key) if isinstance(lpos, dict) else None
-        if not (isinstance(pos, (list, tuple)) and len(pos) == 2):
-            pos = self.app.cfg.get('pos_' + self.key)
         if self.drag is not None:
             cx, cy = (self.cx, self.cy)
-        elif isinstance(pos, (list, tuple)) and len(pos) == 2:
-            cx, cy = (int(pos[0]), int(pos[1]))
         else:
             cx, cy = (int(dx), int(dy))
+            for cand in (lpos.get('pos_' + self.key) if isinstance(lpos, dict) else None, self.app.cfg.get('pos_' + self.key)):
+                if isinstance(cand, (list, tuple)) and len(cand) == 2:
+                    try:
+                        cx, cy = (int(cand[0]), int(cand[1]))
+                        break
+                    except (TypeError, ValueError):
+                        pass
         cx, cy = clamp_widget_center(cx, cy, w, h, m)
         self.cx, self.cy, self.w, self.h = (cx, cy, w, h)
         sig = (text, color, size, w, h, cx, cy, m['left'], m['top'])
@@ -2696,11 +2703,8 @@ class App:
         self.icon_gone_since = None
         self.qi_cand = None
         self.qi_data = None
-        self.name_miss_since = None
         if isinstance(getattr(self, 'hist', None), dict):
             self.hist.clear()
-        if isinstance(getattr(self, 'name_buf', None), list):
-            self.name_buf.clear()
         if isinstance(getattr(self, 'same', None), dict):
             self.same.pop('team', None)
         self.clear_name_state()
@@ -2805,7 +2809,6 @@ class App:
         else:
             t = None
         self.cfg['capture_target'] = t
-        self.last_game_hwnd = t.get('hwnd') if t else None
         self.discard_stale_hud_work()
         self.clear_name_state()
         self.touch()
@@ -3161,6 +3164,9 @@ class App:
             return False
         bx, by, bw, bh = data['box']
         self.cfg['icon'] = {'x': int(bx), 'y': int(by), 'w': int(bw), 'h': int(bh), 'source': 'auto', 'kind': data['type']}
+        if self.hud_reval is not None:
+            self.hud_reval.discard('icon')
+        self.clear_name_state()
         self.icon_scale = None
         self.ensure_icon_templates(max(bw, bh) - 4)
         self.update_icon_preview(kind=data['type'])
@@ -3427,7 +3433,7 @@ class App:
                 s_fire = s_key and (not self.sk_down) and active_mods == set(smods)
                 self.hk_down = r_key
                 self.sk_down = s_key
-                if s_fire and (not (r_fire and len(rmods) > len(smods))):
+                if s_fire:
                     self.save_fight()
                 if r_fire and (rvk != svk or not s_fire):
                     self.reset_timer()
@@ -3787,17 +3793,21 @@ class App:
         lp = self.cfg.get('layout_pos')
         lpos = lp.get(res) if isinstance(lp, dict) else None
         rel = lpos.get('team_box_rel') if isinstance(lpos, dict) else None
+        px = py = None
         if isinstance(rel, (list, tuple)) and len(rel) == 2:
-            px, py = (int(m['left']) + int(rel[0]), int(m['top']) + int(rel[1]))
-        else:
+            try:
+                px, py = (int(m['left']) + int(rel[0]), int(m['top']) + int(rel[1]))
+            except (TypeError, ValueError):
+                pass
+        if px is None:
             pos = self.cfg.get('team_box_pos')
             if isinstance(pos, (list, tuple)) and len(pos) == 2:
                 try:
                     px, py = (int(pos[0]), int(pos[1]))
-                except Exception:
-                    px, py = (max(int(m['width']) - max(260, tw), 0) + int(m['left']), 220 + int(m['top']))
-            else:
-                px, py = (max(int(m['width']) - max(260, tw), 0) + int(m['left']), 220 + int(m['top']))
+                except (TypeError, ValueError):
+                    pass
+        if px is None:
+            px, py = (max(int(m['width']) - max(260, tw), 0) + int(m['left']), 220 + int(m['top']))
         px, py = clamp_box_origin(px, py, tw, th, m)
         try:
             tbox.geometry(f'+{px}+{py}')
@@ -4021,7 +4031,8 @@ class App:
                     raise OSError(f'Incomplete export for {ext}')
             base = os.path.join(folder, 'fight')
             for ext in ('.csv', '.html', '.png'):
-                os.replace(staged.pop(ext), base + ext)
+                os.replace(staged[ext], base + ext)
+                staged.pop(ext, None)
             rec['folder'] = folder
             self.set_status(f'Saved to Fights/{os.path.basename(folder)} (png, html, csv)', now)
         except Exception as e:
@@ -4047,7 +4058,8 @@ class App:
             if self.tstate != 'run' or not self.stop_pending() or stuck:
                 cur['pending_save'] = False
                 cur['stop_save_at'] = None
-                stale_ref = t_save if (stuck and t_save is not None and (cur.get('dmg_sample_t') or 0.0) <= t_save) else None
+                latest_dmg = max((cur.get('dmg_sample_t') or 0.0), max(cur.get('dmg_t', {}).values(), default=0.0))
+                stale_ref = t_save if (stuck and t_save is not None and latest_dmg <= t_save) else None
                 self.write_fight(cur, max(now - cur['t0'], 0.1), now, stale_ref=stale_ref)
         for fid, rec in list(self.pending_recs.items()):
             if rec is self.rec and not self.can_read_dmg():
@@ -4120,8 +4132,8 @@ class App:
 
     def place_keys(self, rec):
         roster, keys = (rec['roster'], list(rec['dmg']))
-        sc = [[name_score(rec['dmg_full'].get(k, k), k in rec['dmg_trunc'], s['keys']) for s in roster] for k in keys]
-        ex = [[k not in rec['dmg_trunc'] and rec['dmg_full'].get(k, k) == s.get('key', max(s['keys'], key=len)) for s in roster] for k in keys]
+        sc = [[name_score(rec['dmg_full'].get(k, k), k in rec['dmg_trunc'], s.get('keys', ())) for s in roster] for k in keys]
+        ex = [[k not in rec['dmg_trunc'] and rec['dmg_full'].get(k, k) == (s.get('key') or max(s['keys'], key=len)) for s in roster] for k in keys]
         pairs, _ = match_unique(sc, ex, 0.75)
         return {keys[i]: roster[j]['id'] for i, j in pairs.items()}
 
@@ -4226,7 +4238,7 @@ class App:
             elif len(rows) >= expected:
                 self.dmg_short_reads = 0
         keys, trunc, full = (list(rec['dmg']), rec['dmg_trunc'], rec['dmg_full'])
-        roster_keys = {s.get('key', max(s['keys'], key=len)) for s in rec['roster'] if s.get('keys') or s.get('key')}
+        roster_keys = {s.get('key') or max(s['keys'], key=len) for s in rec['roster'] if s.get('keys') or s.get('key')}
         sc = []
         for r in rows:
             row_sc = []
@@ -4251,7 +4263,8 @@ class App:
             else:
                 if is_final:
                     if rec['roster']:
-                        if not any((name_score(r['key'], r['trunc'], s['keys']) >= 0.75 for s in rec['roster'])):
+                        used_slots = set(rec['key_slot'].values())
+                        if not any((name_score(r['key'], r['trunc'], s.get('keys', ())) >= 0.75 for s in rec['roster'] if s['id'] not in used_slots)):
                             continue
                     else:
                         cand = rec.setdefault('final_new', {})
