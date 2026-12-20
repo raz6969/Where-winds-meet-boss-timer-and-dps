@@ -486,9 +486,8 @@ def match_unique(sc, exact, thr):
             unsure.add(i)
         else:
             best[i] = ranked[0]
-    vague = set(unsure)
     for i, (v, j) in best.items():
-        rivals = [sc[r][j] for r in rows if r != i and r not in vague]
+        rivals = [sc[r][j] for r in rows if r != i]
         if rivals and v - max(rivals) < AMBIG_MARGIN:
             unsure.add(i)
         else:
@@ -611,7 +610,7 @@ def freshness(rec, ref):
     """Players whose last accepted read is recent at time ref and who were not missing from a later live read."""
     st = rec.get('dmg_sample_t')
     ages = {k: ref - t for k, t in rec.get('dmg_t', {}).items()}
-    fresh = [k for k, t in rec.get('dmg_t', {}).items() if ref - t <= DMG_STALE and not (st is not None and st > t and t < ref)]
+    fresh = [k for k, t in rec.get('dmg_t', {}).items() if ref - t <= DMG_STALE and not (st is not None and st <= ref and st > t and t < ref)]
     return (fresh, ages)
 
 def build_fight_data(rec, final, hp_color, qi_color):
@@ -931,13 +930,43 @@ def _valid_client(win, own_pid):
         return None
     return {'left': int(win['left']), 'top': int(win['top']), 'width': w, 'height': h, 'hwnd': win.get('hwnd')}
 
+_WIN32_ENUM_CB = None
+
+def _init_win32_api():
+    global _WIN32_ENUM_CB
+    if os.name != 'nt':
+        return (None, None)
+    from ctypes import wintypes
+    u32 = ctypes.windll.user32
+    dwm = getattr(ctypes.windll, 'dwmapi', None)
+    if _WIN32_ENUM_CB is None:
+        _WIN32_ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wintypes.HWND
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetClassNameW.restype = ctypes.c_int
+        u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetClientRect.restype = wintypes.BOOL
+        u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        u32.ClientToScreen.restype = wintypes.BOOL
+        u32.EnumWindows.argtypes = [_WIN32_ENUM_CB, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        if dwm is not None:
+            dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+            dwm.DwmGetWindowAttribute.restype = ctypes.c_long
+    return (u32, dwm)
+
 def _enum_win32_windows():
     if os.name != 'nt':
         return (None, [])
     from ctypes import wintypes
-    u32 = ctypes.windll.user32
-    dwm = getattr(ctypes.windll, 'dwmapi', None)
-    u32.GetForegroundWindow.restype = wintypes.HWND
+    u32, dwm = _init_win32_api()
     fg = u32.GetForegroundWindow()
     out = []
 
@@ -960,8 +989,6 @@ def _enum_win32_windows():
             return
         out.append({'hwnd': int(hwnd), 'pid': int(pid.value), 'cls': buf.value, 'visible': True, 'iconic': False, 'cloaked': int(cloaked.value), 'left': int(pt.x), 'top': int(pt.y), 'width': int(rc.right - rc.left), 'height': int(rc.bottom - rc.top)})
 
-    cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
     def cb(hwnd, _lp):
         try:
             inspect(hwnd)
@@ -969,7 +996,7 @@ def _enum_win32_windows():
             pass
         return True
 
-    u32.EnumWindows(cb_type(cb), 0)
+    u32.EnumWindows(_WIN32_ENUM_CB(cb), 0)
     return (int(fg) if fg else None, out)
 
 def find_game_client(own_pid, monitors, last_hwnd=None, windows=None, fg_hwnd=None):
@@ -1426,7 +1453,10 @@ class HudWorker(threading.Thread):
                     self.wake_ev.wait(0.30)
                     self.wake_ev.clear()
                     continue
-                self.process_frame(frame, st)
+                try:
+                    self.process_frame(frame, st)
+                except Exception:
+                    log_error('hud_worker')
                 self.wake_ev.wait(0.30)
                 self.wake_ev.clear()
         except Exception:
@@ -1540,9 +1570,8 @@ class App:
     def __init__(self):
         self.cfg = load_config()
         self.sct = mss.mss()
-        client = find_game_client(os.getpid(), self.sct.monitors)
-        self.mon = {'left': client['left'], 'top': client['top'], 'width': client['width'], 'height': client['height']}
-        self.last_game_hwnd = client.get('hwnd')
+        m1 = self.sct.monitors[1] if len(self.sct.monitors) > 1 else self.sct.monitors[0]
+        self.mon = {'left': int(m1['left']), 'top': int(m1['top']), 'width': int(m1['width']), 'height': int(m1['height'])}
         self.diamond_confirmed = bool(self.cfg.get('diamond_confirmed', False))
         self.diamond_encounters = int(self.cfg.get('diamond_encounters', 0))
         self.hud_q = queue.Queue(maxsize=16)
@@ -1611,6 +1640,10 @@ class App:
         self.tbox = None
         self.tbox_shown = False
         self.tb_last = None
+        if self.can_switch_client():
+            client = find_game_client(os.getpid(), self.sct.monitors)
+            self.mon = {'left': client['left'], 'top': client['top'], 'width': client['width'], 'height': client['height']}
+            self.last_game_hwnd = client.get('hwnd')
         self.load_templates()
         self.root = tk.Tk()
         self.root.title(f'Gujaboss {VERSION}')
@@ -2159,8 +2192,21 @@ class App:
             self.ensure_icon_templates(max(self.cfg['icon']['w'], self.cfg['icon']['h']) - 4)
         self.update_icon_preview()
 
+    def can_switch_client(self):
+        if not self.cfg.get('auto_hud', True):
+            return False
+        if not self.hud_need():
+            regs = [self.cfg.get(k) for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area') if isinstance(self.cfg.get(k), dict)]
+            if regs and all((r.get('source') == 'manual' for r in regs)):
+                return False
+        if self.tstate == 'run':
+            return False
+        if self.pending_recs or (self.rec is not None and self.tstate == 'done' and not self.rec['finalized']):
+            return False
+        return True
+
     def set_client_rect(self, rect):
-        if not rect:
+        if not rect or not self.can_switch_client():
             return False
         old = self.mon
         same = (old and old.get('left') == rect['left'] and old.get('top') == rect['top']
@@ -2427,8 +2473,9 @@ class App:
             elif kind == 'icon':
                 self.apply_auto_icon(data)
             elif kind == 'team_prop':
-                cur = self.cfg.get('team_area')
-                if cur is not None:
+                if not self.cfg.get('auto_hud', True) or self.cfg.get('team_area') is not None:
+                    continue
+                if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
                     continue
                 if w is not None and w.ready:
                     if ocr_free and now - self.hud_team_job_t >= 1.0:
@@ -2436,7 +2483,7 @@ class App:
                         if w.submit('hud_team', data['crop'], now, meta):
                             self.hud_team_job_t = now
                             ocr_free = w.jobs.qsize() < 2
-                elif not data.get('needs_ocr') and data.get('stable3'):
+                elif (not self.ocr_enabled or (w is not None and w.error)) and not data.get('needs_ocr') and data.get('stable3'):
                     bx, by, bw, bh = data['box']
                     self.cfg['team_area'] = {'x': int(bx), 'y': int(by), 'w': int(bw), 'h': int(bh), 'source': 'auto'}
                     self.hud_team_count = int(data['rows'])
@@ -2444,7 +2491,9 @@ class App:
                     self.touch()
                     self.hud_update_state()
             elif kind == 'dmg_patch':
-                if self.cfg.get('dmg_area') is not None:
+                if not self.cfg.get('auto_hud', True) or self.cfg.get('dmg_area') is not None:
+                    continue
+                if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
                     continue
                 if ocr_free and now - self.hud_dmg_job_t >= 1.0:
                     meta = {k: data[k] for k in ('frame', 'ox', 'oy', 'px', 'py', 'scale', 'team_count', 'excl', 'res')}
@@ -2779,6 +2828,7 @@ class App:
             st = self.bar_state
             if st in ('fill', 'empty'):
                 self.icon_last = now
+                self.icon_gone_since = None
             elif self.frame_no % 2 == 0:
                 self.scan_icon(now)
             if st == 'fill' and self.last_pct.get('hp', 0.0) > 1.0:
@@ -3193,7 +3243,15 @@ class App:
                 unsure.add(i)
                 continue
             else:
-                k = r['key']
+                rk = r['key']
+                if rk in rec['dmg']:
+                    n = 2
+                    while f'{rk}#{n}' in rec['dmg']:
+                        n += 1
+                    k = f'{rk}#{n}'
+                    full[k] = rk
+                else:
+                    k = rk
                 if r['trunc']:
                     trunc.add(k)
             if not r['trunc'] or k not in rec['dmg_raw']:
@@ -3205,7 +3263,8 @@ class App:
         if is_final:
             self.settle_dps(rec, rec['final'])
         else:
-            rec['dmg_sample_t'] = ts
+            if not (self.stop_pending() and self.gone_since is not None and ts > self.gone_since):
+                rec['dmg_sample_t'] = ts
             if got:
                 rec['dps'] = {k: self.player_dps(rec, k) for k in rec['dmg']}
                 rec['team_dps'] = sum(rec['dps'].values())
@@ -3326,10 +3385,15 @@ class App:
             self.draw_at(x, y, text, fg, size, 'w')
 
     def recalibrate(self):
+        auto_updated = False
         for k in ('hp', 'qi'):
             r = self.cfg[k]
             if r:
                 r.update(calibrate(self.grab(r)))
+                if r.get('source') == 'auto':
+                    auto_updated = True
+        if auto_updated:
+            self.save_auto_profile()
         self.touch()
         self.status.set('Colours recalibrated.')
 
@@ -3476,7 +3540,7 @@ class App:
         self.canvas.delete('all')
         if self.poll_tray():
             return True
-        if getattr(self, 'sct', None) is not None and getattr(self, 'ov', None) is not None and now - self.last_client_check >= 1.0:
+        if getattr(self, 'sct', None) is not None and getattr(self, 'ov', None) is not None and now - self.last_client_check >= 1.0 and self.can_switch_client():
             self.last_client_check = now
             try:
                 self.set_client_rect(find_game_client(os.getpid(), self.sct.monitors, self.last_game_hwnd))
