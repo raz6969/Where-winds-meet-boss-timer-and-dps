@@ -1859,7 +1859,9 @@ class App:
         now = time.perf_counter() if now is None else now
         cur = self.rec
         if cur is not None and cur['pending_save'] and cur['final'] is None:
-            if self.tstate != 'run' or not self.stop_pending() or (cur['stop_save_at'] is not None and now - cur['stop_save_at'] >= STOP_CONFIRM + 0.5):
+            t_save = cur['stop_save_at']
+            stuck = t_save is not None and ((self.icon_ready() and self.icon_last - t_save >= STOP_CONFIRM) or now - t_save >= STOP_CONFIRM * 2 + 0.5)
+            if self.tstate != 'run' or not self.stop_pending() or stuck:
                 cur['pending_save'] = False
                 cur['stop_save_at'] = None
                 self.write_fight(cur, max(now - cur['t0'], 0.1), now)
