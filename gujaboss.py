@@ -93,11 +93,12 @@ PANEL = '#161616'
 GOLD = '#d4af37'
 GOLD_DIM = '#7a6522'
 TEXT = '#e8d9a8'
-DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
+DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'capture_target': None, 'manual_backup': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
 
 def load_config():
     cfg = dict(DEFAULT)
     cfg['auto_profiles'] = {}
+    cfg['manual_backup'] = {}
     loaded = None
     for path in (CONFIG, LEGACY_CONFIG):
         try:
@@ -107,12 +108,17 @@ def load_config():
             break
         except Exception:
             continue
+    if not isinstance(cfg.get('manual_backup'), dict):
+        cfg['manual_backup'] = {}
     if loaded is not None:
         for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
             if isinstance(cfg.get(k), dict) and 'source' not in cfg[k]:
                 cfg[k] = dict(cfg[k], source='manual')
+                cfg['manual_backup'][k] = dict(cfg[k])
     if not isinstance(cfg.get('auto_profiles'), dict):
         cfg['auto_profiles'] = {}
+    if cfg.get('capture_target') is not None and not isinstance(cfg.get('capture_target'), dict):
+        cfg['capture_target'] = None
     if loaded is not None and loaded.get('cfg_ver', 1) < 2:
         cfg['stop_at_zero'] = False
     if loaded is not None and 'auto_hide' not in loaded:
@@ -875,6 +881,20 @@ class OcrWorker(threading.Thread):
             self.out.put((kind, ts, lines, fid))
 
 _SKIP_CLASSES = {'Progman', 'WorkerW', 'Shell_TrayWnd'}
+_NON_GAME_EXES = {'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe', 'opera.exe', 'discord.exe', 'code.exe', 'explorer.exe'}
+_NON_GAME_CLASSES = {'Chrome_WidgetWin_1', 'MozillaWindowClass'}
+_GAME_EXE_TAGS = ('wwm', 'wherewindsmeet', 'where_winds_meet')
+_GAME_TITLE_TAGS = ('where winds meet', '燕雲十六聲', '燕云十六声')
+
+def region_fits(r, mon):
+    if not isinstance(r, dict) or not isinstance(mon, dict):
+        return False
+    try:
+        x, y, w, h = (int(r['x']), int(r['y']), int(r['w']), int(r['h']))
+        mw, mh = (int(mon['width']), int(mon['height']))
+    except (KeyError, TypeError, ValueError):
+        return False
+    return w > 0 and h > 0 and x >= 0 and y >= 0 and x + w <= mw and y + h <= mh
 
 def hud_scale(frame):
     h, w = frame.shape[:2]
@@ -920,6 +940,19 @@ def trim_letterbox(frame):
         return (0, 0, w, h)
     return (left, top, nw, nh)
 
+def is_game_window(win):
+    exe = (win.get('exe') or '').strip().lower()
+    cls = (win.get('cls') or '').strip()
+    title = (win.get('title') or '').strip().lower()
+    if exe in _NON_GAME_EXES:
+        return False
+    stem = os.path.splitext(exe)[0]
+    if stem and any((tag in stem for tag in _GAME_EXE_TAGS)):
+        return True
+    if cls not in _NON_GAME_CLASSES and any((tag in title for tag in _GAME_TITLE_TAGS)):
+        return True
+    return False
+
 def _valid_client(win, own_pid):
     if not win.get('visible') or win.get('iconic') or win.get('cloaked'):
         return None
@@ -928,7 +961,7 @@ def _valid_client(win, own_pid):
     w, h = (int(win.get('width', 0)), int(win.get('height', 0)))
     if w < 640 or h < 360 or not (1.0 <= w / h <= 4.0):
         return None
-    return {'left': int(win['left']), 'top': int(win['top']), 'width': w, 'height': h, 'hwnd': win.get('hwnd')}
+    return {'left': int(win['left']), 'top': int(win['top']), 'width': w, 'height': h, 'hwnd': win.get('hwnd'), 'pid': win.get('pid'), 'cls': win.get('cls') or '', 'title': win.get('title') or '', 'exe': (win.get('exe') or '').lower()}
 
 _WIN32_ENUM_CB = None
 
@@ -938,6 +971,7 @@ def _init_win32_api():
         return (None, None)
     from ctypes import wintypes
     u32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
     dwm = getattr(ctypes.windll, 'dwmapi', None)
     if _WIN32_ENUM_CB is None:
         _WIN32_ENUM_CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -951,12 +985,20 @@ def _init_win32_api():
         u32.GetWindowThreadProcessId.restype = wintypes.DWORD
         u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         u32.GetClassNameW.restype = ctypes.c_int
+        u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetWindowTextW.restype = ctypes.c_int
         u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u32.GetClientRect.restype = wintypes.BOOL
         u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
         u32.ClientToScreen.restype = wintypes.BOOL
         u32.EnumWindows.argtypes = [_WIN32_ENUM_CB, wintypes.LPARAM]
         u32.EnumWindows.restype = wintypes.BOOL
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         if dwm is not None:
             dwm.DwmGetWindowAttribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
             dwm.DwmGetWindowAttribute.restype = ctypes.c_long
@@ -967,8 +1009,27 @@ def _enum_win32_windows():
         return (None, [])
     from ctypes import wintypes
     u32, dwm = _init_win32_api()
+    k32 = ctypes.windll.kernel32
     fg = u32.GetForegroundWindow()
     out = []
+    pid_exe = {}
+
+    def get_exe(pid_val):
+        if pid_val in pid_exe:
+            return pid_exe[pid_val]
+        exe = ''
+        if pid_val:
+            h = k32.OpenProcess(0x1000, False, pid_val)
+            if h:
+                try:
+                    pbuf = ctypes.create_unicode_buffer(512)
+                    plen = wintypes.DWORD(512)
+                    if k32.QueryFullProcessImageNameW(h, 0, pbuf, ctypes.byref(plen)):
+                        exe = os.path.basename(pbuf.value).lower()
+                finally:
+                    k32.CloseHandle(h)
+        pid_exe[pid_val] = exe
+        return exe
 
     def inspect(hwnd):
         if not hwnd or not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
@@ -977,6 +1038,8 @@ def _enum_win32_windows():
         u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         buf = ctypes.create_unicode_buffer(64)
         u32.GetClassNameW(hwnd, buf, 64)
+        tbuf = ctypes.create_unicode_buffer(256)
+        u32.GetWindowTextW(hwnd, tbuf, 256)
         cloaked = ctypes.c_int(0)
         if dwm is not None:
             try:
@@ -987,7 +1050,7 @@ def _enum_win32_windows():
         pt = wintypes.POINT(0, 0)
         if not u32.GetClientRect(hwnd, ctypes.byref(rc)) or not u32.ClientToScreen(hwnd, ctypes.byref(pt)):
             return
-        out.append({'hwnd': int(hwnd), 'pid': int(pid.value), 'cls': buf.value, 'visible': True, 'iconic': False, 'cloaked': int(cloaked.value), 'left': int(pt.x), 'top': int(pt.y), 'width': int(rc.right - rc.left), 'height': int(rc.bottom - rc.top)})
+        out.append({'hwnd': int(hwnd), 'pid': int(pid.value), 'cls': buf.value, 'title': tbuf.value, 'exe': get_exe(int(pid.value)), 'visible': True, 'iconic': False, 'cloaked': int(cloaked.value), 'left': int(pt.x), 'top': int(pt.y), 'width': int(rc.right - rc.left), 'height': int(rc.bottom - rc.top)})
 
     def cb(hwnd, _lp):
         try:
@@ -999,34 +1062,85 @@ def _enum_win32_windows():
     u32.EnumWindows(_WIN32_ENUM_CB(cb), 0)
     return (int(fg) if fg else None, out)
 
-def find_game_client(own_pid, monitors, last_hwnd=None, windows=None, fg_hwnd=None):
+def _target_match_rank(win, target):
+    texe = (target.get('exe') or '').strip().lower()
+    tcls = (target.get('cls') or '').strip()
+    ttitle = (target.get('title') or '').strip().lower()
+    if texe and win['exe'] != texe:
+        return 0
+    if tcls and win['cls'] != tcls:
+        return 0
+    if not texe and not tcls:
+        return 2 if ttitle and win['title'].strip().lower() == ttitle else 0
+    if ttitle and win['title'].strip().lower() == ttitle:
+        return 2
+    return 1
+
+def find_game_client(own_pid, monitors, last_hwnd=None, windows=None, fg_hwnd=None, target=None):
     if windows is None:
         try:
             fg_hwnd, windows = _enum_win32_windows()
         except Exception:
             fg_hwnd, windows = (None, [])
-    valid = {}
+    all_valid = {}
     for w in windows:
         r = _valid_client(w, own_pid)
         if r is not None and r['hwnd'] is not None:
-            valid[r['hwnd']] = r
+            all_valid[r['hwnd']] = r
+    if isinstance(target, dict) and any((target.get(k) for k in ('exe', 'cls', 'title'))):
+        matched = {h: (rk, r) for h, r in all_valid.items() for rk in (_target_match_rank(r, target),) if rk > 0}
+        if not matched:
+            return None
+        if last_hwnd in matched:
+            return matched[last_hwnd][1]
+        if fg_hwnd in matched:
+            return matched[fg_hwnd][1]
+        return max(matched.values(), key=lambda x: (x[0], x[1]['width'] * x[1]['height']))[1]
+    valid = {h: r for h, r in all_valid.items() if is_game_window(r)}
     if fg_hwnd in valid:
         return valid[fg_hwnd]
     if last_hwnd in valid:
         return valid[last_hwnd]
     if valid:
         return max(valid.values(), key=lambda r: r['width'] * r['height'])
-    m = monitors[1] if len(monitors) > 1 else monitors[0]
-    return {'left': int(m['left']), 'top': int(m['top']), 'width': int(m['width']), 'height': int(m['height']), 'hwnd': None}
+    return None
+
+def is_client_obscured(client, fg_hwnd, own_pid, windows=None):
+    if not client or not fg_hwnd or fg_hwnd == client.get('hwnd'):
+        return False
+    if windows is None:
+        try:
+            fg2, windows = _enum_win32_windows()
+            if fg_hwnd is None:
+                fg_hwnd = fg2
+        except Exception:
+            return False
+    fg = next((w for w in windows if w.get('hwnd') == fg_hwnd), None)
+    if fg is None or not fg.get('visible') or fg.get('iconic') or fg.get('cloaked'):
+        return False
+    if fg.get('cls') in _SKIP_CLASSES:
+        return False
+    fpid = fg.get('pid')
+    if fpid == own_pid or (client.get('pid') is not None and fpid == client.get('pid')):
+        return False
+    fw, fh = (int(fg.get('width', 0)), int(fg.get('height', 0)))
+    if fw <= 0 or fh <= 0:
+        return False
+    c_rect = (int(client['left']), int(client['top']), int(client['width']), int(client['height']))
+    f_rect = (int(fg['left']), int(fg['top']), fw, fh)
+    return _rects_overlap(c_rect, f_rect)
 
 def has_right_empty_track(frame, box, paired_box=None):
     x, y, w, h = box
     H, W = frame.shape[:2]
     r0 = x + w
-    r_max = min(W, r0 + max(8, round(0.35 * w)))
+    gap = (paired_box[0] + paired_box[2]) - r0 if paired_box is not None else 0
+    pad_after = max(10, round(0.020 * w)) + 4
+    scan_w = max(8, round(0.35 * w), gap + pad_after if gap >= 2 else 0)
+    r_max = min(W, r0 + scan_w)
     if r_max - r0 < 3 or h <= 0 or y < 0 or y + h > H:
         return False
-    y0, y1 = row_slice(h)
+    y0, y1 = (0, h) if h < 3 else row_slice(h)
     a = frame[y + y0:y + y1, r0:r_max, :3].astype(np.float32)
     luma = a[:, :, 2] * 0.299 + a[:, :, 1] * 0.587 + a[:, :, 0] * 0.114
     col_med = np.median(luma, axis=0)
@@ -1034,7 +1148,7 @@ def has_right_empty_track(frame, box, paired_box=None):
     dark = (col_med < 72.0) & (col_std < 14.0)
     if dark[0]:
         start = 0
-    elif len(dark) > 1 and dark[1]:
+    elif len(dark) > 1 and dark[1] and col_med[0] < 90.0 and col_med[0] - col_med[1] < 25.0:
         start = 1
     else:
         return False
@@ -1042,13 +1156,22 @@ def has_right_empty_track(frame, box, paired_box=None):
     while end < len(dark) and dark[end]:
         end += 1
     run = end - start
-    min_run = 2 if paired_box is not None and (paired_box[0] + paired_box[2]) - (x + w) >= 2 else 4
-    if run < min_run or end >= len(col_med):
+    min_run = 2 if gap >= 2 else 4
+    max_run = gap + 3 if gap >= 2 else max(10, round(0.12 * w))
+    if run < min_run or run > max_run or end >= len(col_med):
         return False
-    track_luma = float(np.median(col_med[start:end]))
-    if float(col_med[end:min(len(col_med), end + 3)].max()) - track_luma < 25.0:
+    seg = col_med[start:end]
+    if float(seg.std()) >= 8.0 or float(np.ptp(seg)) > 20.0:
         return False
-    lx0 = max(0, x - 4)
+    track_luma = float(np.median(seg))
+    cap_peak = float(col_med[end:min(len(col_med), end + 3)].max())
+    if cap_peak - track_luma < 25.0:
+        return False
+    a0 = end + max(4, round(0.008 * w))
+    a1 = min(len(col_med), end + max(10, round(0.020 * w)))
+    if a1 - a0 >= 3 and float(np.median(col_med[a0:a1])) > cap_peak - 15.0:
+        return False
+    lx0 = max(0, x - 3)
     if x <= lx0:
         return False
     la = frame[y + y0:y + y1, lx0:x, :3].astype(np.float32)
@@ -1435,30 +1558,27 @@ class HudWorker(threading.Thread):
                     self.bar_acq.reset()
                     self.icon_hist.clear()
                     self.team_hist.clear()
+                self.wake_ev.clear()
                 st = self.get_state()
-                if not st or not st['need']:
-                    self.wake_ev.clear()
-                    if self.stop_ev.is_set():
-                        break
+                if self.stop_ev.is_set():
+                    break
+                if not st or not st['need'] or st.get('paused'):
                     self.wake_ev.wait()
                     continue
                 mon = st.get('mon')
                 if not mon or mon['width'] < 320 or mon['height'] < 180:
                     self.wake_ev.wait(0.30)
-                    self.wake_ev.clear()
                     continue
                 try:
                     frame = np.array(sct.grab(mon))[:, :, :3]
                 except Exception:
                     self.wake_ev.wait(0.30)
-                    self.wake_ev.clear()
                     continue
                 try:
                     self.process_frame(frame, st)
                 except Exception:
                     log_error('hud_worker')
                 self.wake_ev.wait(0.30)
-                self.wake_ev.clear()
         except Exception:
             log_error('hud worker')
         finally:
@@ -1555,6 +1675,10 @@ class App:
     diamond_miss_since = None
     last_game_hwnd = None
     last_client_check = 0.0
+    client_found = True
+    client_paused = False
+    client_pause_reason = ''
+    profile_pending = False
     hud_worker = None
     hud_q = None
     hud_state = None
@@ -1640,10 +1764,28 @@ class App:
         self.tbox = None
         self.tbox_shown = False
         self.tb_last = None
+        self.client_found = True
+        self.client_paused = False
+        self.client_pause_reason = ''
+        self.profile_pending = False
         if self.can_switch_client():
-            client = find_game_client(os.getpid(), self.sct.monitors)
-            self.mon = {'left': client['left'], 'top': client['top'], 'width': client['width'], 'height': client['height']}
-            self.last_game_hwnd = client.get('hwnd')
+            try:
+                fg_h, wins = _enum_win32_windows()
+            except Exception:
+                fg_h, wins = (None, [])
+            client = find_game_client(os.getpid(), self.sct.monitors, windows=wins, fg_hwnd=fg_h, target=self.cfg.get('capture_target'))
+            if client is not None:
+                self.mon = {'left': client['left'], 'top': client['top'], 'width': client['width'], 'height': client['height']}
+                self.last_game_hwnd = client.get('hwnd')
+                if is_client_obscured(client, fg_h, os.getpid(), windows=wins):
+                    self.client_paused = True
+                    self.client_pause_reason = 'Game window obscured (paused)'
+            else:
+                self.client_found = False
+                self.client_paused = True
+                self.client_pause_reason = 'Waiting for game window'
+                self.profile_pending = True
+            self.last_client_check = time.perf_counter()
         self.load_templates()
         self.root = tk.Tk()
         self.root.title(f'Gujaboss {VERSION}')
@@ -1655,7 +1797,15 @@ class App:
         self.root.attributes('-topmost', True)
         self.root.configure(bg=GOLD)
         self.root.geometry('+40+40')
-        self.status = tk.StringVar(value='Waiting for clear boss bars' if self.cfg.get('auto_hud', True) else 'Mark the HP and Qi bars.')
+        if self.client_paused and self.client_pause_reason:
+            init_status = self.client_pause_reason
+        elif self.all_enabled_manual():
+            init_status = 'All regions are manual. Click Use auto (all) to use auto-detect.'
+        elif self.cfg.get('auto_hud', True):
+            init_status = 'Waiting for clear boss bars'
+        else:
+            init_status = 'Mark the HP and Qi bars.'
+        self.status = tk.StringVar(value=init_status)
         self.show = tk.BooleanVar(value=True)
         outer = tk.Frame(self.root, bg=BG)
         outer.pack(padx=1, pady=1)
@@ -1687,9 +1837,26 @@ class App:
         right.grid(row=0, column=1, sticky='n', padx=(12, 0))
         self.auto_hud = tk.BooleanVar(value=bool(self.cfg.get('auto_hud', True)))
         self.chk(left, 'Auto-detect HUD', self.auto_hud, self.on_auto_hud_toggle)
-        self.btn(left, 'Re-detect HUD', self.redetect_hud)
-        self.btn(left, 'Mark HP bar', lambda: self.mark('hp'))
-        self.btn(left, 'Mark Qi bar', lambda: self.mark('qi'))
+        hrow1 = tk.Frame(left, bg=BG)
+        hrow1.pack(fill='x')
+        b_redet = self.btn(hrow1, 'Re-detect HUD', self.redetect_hud)
+        b_redet.configure(width=11, padx=4)
+        b_redet.pack_configure(side='left', fill='x', expand=True, padx=(0, 2))
+        b_win = self.btn(hrow1, 'Select window', self.select_window)
+        b_win.configure(width=11, padx=4)
+        b_win.pack_configure(side='left', fill='x', expand=True, padx=(2, 0))
+        hrow2 = tk.Frame(left, bg=BG)
+        hrow2.pack(fill='x')
+        b_auto = self.btn(hrow2, 'Use auto (all)', self.use_auto_detection)
+        b_auto.configure(width=11, padx=4)
+        b_auto.pack_configure(side='left', fill='x', expand=True, padx=(0, 2))
+        b_rest = self.btn(hrow2, 'Restore manual', self.restore_manual_regions)
+        b_rest.configure(width=11, padx=4)
+        b_rest.pack_configure(side='left', fill='x', expand=True, padx=(2, 0))
+        b_hp = self.btn(left, 'Mark HP bar', lambda: self.mark('hp'))
+        b_hp.bind('<Button-3>', lambda _e: self.use_auto_detection(['hp']))
+        b_qi = self.btn(left, 'Mark Qi bar', lambda: self.mark('qi'))
+        b_qi.bind('<Button-3>', lambda _e: self.use_auto_detection(['qi']))
         self.btn(left, 'Recalibrate colours', self.recalibrate)
         self.chk(left, 'Show overlay', self.show)
         self.show_hp_pct = tk.BooleanVar(value=bool(self.cfg['show_hp_pct']))
@@ -1714,7 +1881,8 @@ class App:
         self.timer_on = tk.BooleanVar(value=bool(self.cfg['timer_on']))
         self.chk(tf, 'Enable timer', self.timer_on, self.on_timer_toggle)
         self.num_row(tf, 'Pre-count (s)', 'pre_count', 0, 30, 0.05)
-        self.btn(tf, 'Mark icon area', lambda: self.mark('icon'))
+        b_ic = self.btn(tf, 'Mark icon area', lambda: self.mark('icon'))
+        b_ic.bind('<Button-3>', lambda _e: self.use_auto_detection(['icon']))
         row = tk.Frame(tf, bg=BG)
         row.pack(fill='x', pady=2)
         bstyle = dict(bg=PANEL, fg=GOLD, activebackground=GOLD, activeforeground=BG, bd=0, relief='flat', highlightthickness=1, highlightbackground=GOLD_DIM, highlightcolor=GOLD, cursor='hand2', font=('Segoe UI', 9, 'bold'), padx=6, pady=3)
@@ -1786,8 +1954,10 @@ class App:
         drow.pack(fill='x')
         b1 = self.btn(drow, 'Mark team list area', lambda: self.mark('team_area'))
         b1.pack_configure(side='left', fill='x', expand=True, padx=(0, 3))
+        b1.bind('<Button-3>', lambda _e: self.use_auto_detection(['team_area']))
         b2 = self.btn(drow, 'Mark damage panel area', lambda: self.mark('dmg_area'))
         b2.pack_configure(side='left', fill='x', expand=True, padx=(3, 0))
+        b2.bind('<Button-3>', lambda _e: self.use_auto_detection(['dmg_area']))
         self.style_row(dinner, 'Team DPS', 'team_size', 'team_fg', 'team_bg', 'team_bg_on', self.apply_team_style)
         self.style_row(dinner, 'DPS', 'my_size', 'my_fg', 'my_bg', 'my_bg_on', None)
         self.dps_msg = tk.StringVar(value='')
@@ -1829,7 +1999,8 @@ class App:
         self.root.bind('<Map>', self.on_map)
         self.root.protocol('WM_DELETE_WINDOW', self.quit)
         self.root.after(400, self.taskbar_button)
-        self.restore_auto_profile(self.mon['width'], self.mon['height'])
+        if not self.profile_pending:
+            self.restore_auto_profile(self.mon['width'], self.mon['height'])
         if isinstance(self.cfg.get('hp'), dict):
             self.ensure_icon_templates(round(0.055 * self.cfg['hp']['w']))
         if isinstance(self.cfg.get('icon'), dict):
@@ -2167,22 +2338,25 @@ class App:
             prof['diamond_encounters'] = max(2, self.diamond_encounters)
         profs[res] = prof
 
-    def restore_auto_profile(self, w, h, clear_missing=False):
+    def restore_auto_profile(self, w, h, clear_missing=True):
         if not self.cfg.get('auto_hud', True):
             return
         prof = (self.cfg.get('auto_profiles') or {}).get(f'{w}x{h}')
+        bounds = {'width': w, 'height': h}
         if self.hud_reval is None:
             self.hud_reval = set()
         for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
             cur = self.cfg.get(k)
             if isinstance(cur, dict) and cur.get('source') == 'manual':
                 continue
-            if isinstance(prof, dict) and isinstance(prof.get(k), dict):
-                self.cfg[k] = dict(prof[k], source='auto')
+            entry = prof.get(k) if isinstance(prof, dict) else None
+            if isinstance(entry, dict) and region_fits(entry, bounds):
+                self.cfg[k] = dict(entry, source='auto')
                 if k in ('hp', 'qi'):
                     self.hud_reval.add(k)
             elif clear_missing:
                 self.cfg[k] = None
+                self.hud_reval.discard(k)
         if isinstance(prof, dict) and prof.get('diamond_confirmed'):
             self.diamond_confirmed = True
             self.diamond_encounters = max(2, int(prof.get('diamond_encounters', 2)))
@@ -2192,13 +2366,24 @@ class App:
             self.ensure_icon_templates(max(self.cfg['icon']['w'], self.cfg['icon']['h']) - 4)
         self.update_icon_preview()
 
-    def can_switch_client(self):
-        if not self.cfg.get('auto_hud', True):
+    def enabled_hud_keys(self):
+        keys = ['hp', 'qi']
+        if self.cfg.get('timer_on'):
+            keys.append('icon')
+        if self.cfg.get('dps_on'):
+            keys.append('team_area')
+        if self.cfg.get('dps_on') or self.cfg.get('team_box_on'):
+            keys.append('dmg_area')
+        return keys
+
+    def all_enabled_manual(self):
+        if not self.cfg.get('auto_hud', True) or self.hud_need():
             return False
-        if not self.hud_need():
-            regs = [self.cfg.get(k) for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area') if isinstance(self.cfg.get(k), dict)]
-            if regs and all((r.get('source') == 'manual' for r in regs)):
-                return False
+        return all((isinstance(self.cfg.get(k), dict) and self.cfg[k].get('source') == 'manual' for k in self.enabled_hud_keys()))
+
+    def can_switch_client(self):
+        if not self.cfg.get('auto_hud', True) or self.all_enabled_manual():
+            return False
         if self.tstate == 'run':
             return False
         if self.pending_recs or (self.rec is not None and self.tstate == 'done' and not self.rec['finalized']):
@@ -2212,51 +2397,165 @@ class App:
         same = (old and old.get('left') == rect['left'] and old.get('top') == rect['top']
                 and old.get('width') == rect['width'] and old.get('height') == rect['height'])
         size_changed = old is None or old.get('width') != rect['width'] or old.get('height') != rect['height']
+        was_pending = bool(self.profile_pending)
+        if was_pending:
+            self.profile_pending = False
         self.mon = {'left': int(rect['left']), 'top': int(rect['top']), 'width': int(rect['width']), 'height': int(rect['height'])}
         if rect.get('hwnd') is not None:
             self.last_game_hwnd = rect['hwnd']
-        if same:
-            return False
         m = self.mon
-        ov = getattr(self, 'ov', None)
-        if ov is not None:
-            try:
-                ov.geometry(f"{m['width']}x{m['height']}+{m['left']}+{m['top']}")
-            except Exception:
-                pass
-        tbox = getattr(self, 'tbox', None)
-        if tbox is not None and hasattr(tbox, 'geometry'):
-            pos = self.cfg.get('team_box_pos')
-            if pos:
-                cx = min(max(int(pos[0]), m['left']), m['left'] + m['width'] - 60)
-                cy = min(max(int(pos[1]), m['top']), m['top'] + m['height'] - 40)
-            else:
-                cx, cy = (max(m['width'] - 260, 0) + m['left'], 220 + m['top'])
-            try:
-                tbox.geometry(f'+{cx}+{cy}')
-            except Exception:
-                pass
-        if size_changed:
+        if not same:
+            ov = getattr(self, 'ov', None)
+            if ov is not None:
+                try:
+                    ov.geometry(f"{m['width']}x{m['height']}+{m['left']}+{m['top']}")
+                except Exception:
+                    pass
+            tbox = getattr(self, 'tbox', None)
+            if tbox is not None and hasattr(tbox, 'geometry'):
+                pos = self.cfg.get('team_box_pos')
+                if pos:
+                    cx = min(max(int(pos[0]), m['left']), m['left'] + m['width'] - 60)
+                    cy = min(max(int(pos[1]), m['top']), m['top'] + m['height'] - 40)
+                else:
+                    cx, cy = (max(m['width'] - 260, 0) + m['left'], 220 + m['top'])
+                try:
+                    tbox.geometry(f'+{cx}+{cy}')
+                except Exception:
+                    pass
+        if size_changed or was_pending:
             self.hud_team_ocr = None
             self.hud_dmg_ocr = None
             self.restore_auto_profile(m['width'], m['height'], clear_missing=True)
             self.hud_update_state()
             if self.hud_worker is not None:
                 self.hud_worker.wake(reset=True)
+        return (not same) or was_pending
+
+    def poll_game_client(self, windows=None, fg_hwnd=None):
+        if not self.cfg.get('auto_hud', True) or self.all_enabled_manual():
+            was_paused = self.client_paused
+            self.client_found = True
+            self.client_paused = False
+            self.client_pause_reason = ''
+            if was_paused:
+                self.hud_update_state()
+            return True
+        if windows is None:
+            try:
+                fg_hwnd, windows = _enum_win32_windows()
+            except Exception:
+                fg_hwnd, windows = (None, [])
+        mons = getattr(getattr(self, 'sct', None), 'monitors', None) or [self.mon]
+        client = find_game_client(os.getpid(), mons, self.last_game_hwnd, windows=windows, fg_hwnd=fg_hwnd, target=self.cfg.get('capture_target'))
+        was_paused = self.client_paused
+        if client is None:
+            self.client_found = False
+            self.client_paused = True
+            self.client_pause_reason = 'Waiting for game window'
+            self.hud_update_state()
+            return False
+        self.client_found = True
+        if self.can_switch_client():
+            self.set_client_rect(client)
+        obscured = is_client_obscured(client, fg_hwnd, os.getpid(), windows=windows)
+        self.client_paused = bool(obscured)
+        self.client_pause_reason = 'Game window obscured (paused)' if obscured else ''
+        self.hud_update_state()
+        if was_paused and not self.client_paused and self.hud_worker is not None:
+            self.hud_worker.wake()
         return True
+
+    def set_capture_target(self, target):
+        if isinstance(target, dict):
+            t = {'exe': str(target.get('exe') or '').lower(), 'cls': str(target.get('cls') or ''), 'title': str(target.get('title') or '')}
+            if not any(t.values()):
+                t = None
+        else:
+            t = None
+        self.cfg['capture_target'] = t
+        self.last_game_hwnd = None
+        self.touch()
+        if t is None:
+            self.set_status('Window target cleared (auto game).')
+        else:
+            label = t['title'] or t['exe'] or t['cls']
+            self.set_status(f'Window target: {label[:36]}')
+
+    def select_window(self):
+        try:
+            _fg, raw = _enum_win32_windows()
+        except Exception:
+            raw = []
+        own = os.getpid()
+        cands = [r for w in raw for r in (_valid_client(w, own),) if r is not None]
+        cands.sort(key=lambda r: (0 if is_game_window(r) else 1, -(r['width'] * r['height'])))
+        win = tk.Toplevel(self.root)
+        win.title('Select game window')
+        win.attributes('-topmost', True)
+        win.configure(bg=BG)
+        cur = self.cfg.get('capture_target')
+        cur_txt = (cur.get('title') or cur.get('exe') or cur.get('cls')) if isinstance(cur, dict) else 'Auto (Where Winds Meet)'
+        tk.Label(win, text=f'Current: {cur_txt}', bg=BG, fg=GOLD, font=('Segoe UI', 9, 'bold'), anchor='w').pack(fill='x', padx=8, pady=(8, 4))
+        lb = tk.Listbox(win, width=56, height=min(12, max(4, len(cands))), bg=PANEL, fg=TEXT, selectbackground=GOLD, selectforeground=BG, bd=0, highlightthickness=1, highlightbackground=GOLD_DIM, font=('Segoe UI', 9))
+        lb.pack(fill='both', expand=True, padx=8, pady=4)
+        for r in cands:
+            name = r['title'] or r['cls'] or '(untitled)'
+            lb.insert('end', f"{name} ({r['exe'] or '?'}, {r['width']}x{r['height']})")
+        if cands:
+            lb.selection_set(0)
+        brow = tk.Frame(win, bg=BG)
+        brow.pack(fill='x', padx=8, pady=(4, 8))
+        bstyle = dict(bg=PANEL, fg=GOLD, activebackground=GOLD, activeforeground=BG, bd=0, relief='flat', highlightthickness=1, highlightbackground=GOLD_DIM, cursor='hand2', font=('Segoe UI', 9, 'bold'), padx=8, pady=3)
+
+        def choose(_e=None):
+            sel = lb.curselection()
+            if not sel:
+                return
+            r = cands[sel[0]]
+            self.set_capture_target({'exe': r['exe'], 'cls': r['cls'], 'title': r['title']})
+            self.poll_game_client()
+            win.destroy()
+
+        def clear_target():
+            self.set_capture_target(None)
+            self.poll_game_client()
+            win.destroy()
+
+        lb.bind('<Double-Button-1>', choose)
+        tk.Button(brow, text='Select', command=choose, **bstyle).pack(side='left', padx=(0, 4))
+        tk.Button(brow, text='Clear (auto game)', command=clear_target, **bstyle).pack(side='left', padx=4)
+        tk.Button(brow, text='Cancel', command=win.destroy, **bstyle).pack(side='right')
+        win.focus_force()
 
     def on_auto_hud_toggle(self):
         on = bool(self.auto_hud.get())
         self.setv('auto_hud', on)
-        self.hud_update_state()
-        if on and self.hud_worker is not None:
-            self.hud_worker.wake(reset=True)
+        if not on:
+            self.client_found = True
+            self.client_paused = False
+            self.client_pause_reason = ''
+            self.hud_update_state()
+        else:
+            if getattr(self, 'sct', None) is not None and not self.all_enabled_manual():
+                self.poll_game_client()
+            else:
+                self.hud_update_state()
+            if not self.client_paused and self.hud_worker is not None:
+                self.hud_worker.wake(reset=True)
 
     def redetect_hud(self):
         if not self.cfg.get('auto_hud', True):
             self.cfg['auto_hud'] = True
             if hasattr(self, 'auto_hud'):
                 self.auto_hud.set(True)
+        if self.all_enabled_manual():
+            self.touch()
+            self.hud_update_state()
+            self.set_status('All regions are manual. Click Use auto (all) to use auto-detect.')
+            return
+        if getattr(self, 'sct', None) is not None:
+            self.poll_game_client()
         res = f"{self.mon['width']}x{self.mon['height']}" if self.mon else None
         prof = (self.cfg.get('auto_profiles') or {}).get(res)
         for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
@@ -2275,9 +2574,93 @@ class App:
         self.last_team_job = 0.0
         self.touch()
         self.hud_update_state()
-        if self.hud_worker is not None:
+        if not self.client_paused and self.hud_worker is not None:
             self.hud_worker.wake(reset=True)
-        self.set_status('Waiting for clear boss bars')
+        self.set_status(self.client_pause_reason if self.client_paused and self.client_pause_reason else 'Waiting for clear boss bars')
+
+    def use_auto_detection(self, keys=None):
+        all_keys = ('hp', 'qi', 'icon', 'team_area', 'dmg_area')
+        if keys is None:
+            target_keys = list(all_keys)
+        elif isinstance(keys, str):
+            target_keys = [keys] if keys in all_keys else []
+        else:
+            target_keys = [k for k in keys if k in all_keys]
+        if not target_keys:
+            return
+        if not self.cfg.get('auto_hud', True):
+            self.cfg['auto_hud'] = True
+            if hasattr(self, 'auto_hud'):
+                self.auto_hud.set(True)
+        backups = self.cfg.setdefault('manual_backup', {})
+        for k in target_keys:
+            cur = self.cfg.get(k)
+            if isinstance(cur, dict) and cur.get('source') == 'manual':
+                backups[k] = dict(cur)
+            self.cfg[k] = None
+            if self.hud_reval is not None:
+                self.hud_reval.discard(k)
+        if 'team_area' in target_keys:
+            self.hud_team_ocr = None
+            self.hud_team_count = None
+            self.team_slots = []
+            self.last_team_job = 0.0
+        if 'dmg_area' in target_keys:
+            self.hud_dmg_ocr = None
+        if 'icon' in target_keys:
+            self.icon_scale = None
+        self.touch()
+        if getattr(self, 'sct', None) is not None and not self.all_enabled_manual():
+            self.poll_game_client()
+        else:
+            self.hud_update_state()
+        if not self.client_paused and self.hud_worker is not None:
+            self.hud_worker.wake(reset=True)
+        if len(target_keys) == 1:
+            label = {'icon': 'Icon', 'team_area': 'Team list', 'dmg_area': 'Damage panel'}.get(target_keys[0], target_keys[0].upper())
+            self.set_status(f'Switched {label} to auto-detect.')
+        else:
+            self.set_status('Switched to auto-detect.')
+
+    def restore_manual_regions(self, keys=None):
+        all_keys = ('hp', 'qi', 'icon', 'team_area', 'dmg_area')
+        if keys is None:
+            target_keys = list(all_keys)
+        elif isinstance(keys, str):
+            target_keys = [keys] if keys in all_keys else []
+        else:
+            target_keys = [k for k in keys if k in all_keys]
+        backups = self.cfg.get('manual_backup')
+        if not isinstance(backups, dict):
+            self.set_status('No saved manual regions to restore.')
+            return False
+        restored = 0
+        for k in target_keys:
+            bk = backups.get(k)
+            if not isinstance(bk, dict):
+                continue
+            self.cfg[k] = dict(bk, source='manual')
+            if self.hud_reval is not None:
+                self.hud_reval.discard(k)
+            if k == 'icon':
+                self.icon_scale = None
+                self.ensure_icon_templates(min(int(bk['w']), int(bk['h'])))
+                self.update_icon_preview()
+            elif k == 'team_area':
+                self.team_slots = []
+                self.last_team_job = 0.0
+            restored += 1
+        if not restored:
+            self.set_status('No saved manual regions to restore.')
+            return False
+        if self.all_enabled_manual():
+            self.client_found = True
+            self.client_paused = False
+            self.client_pause_reason = ''
+        self.touch()
+        self.hud_update_state()
+        self.set_status('Manual regions restored.')
+        return True
 
     def overlay_rects(self):
         m = self.mon
@@ -2323,6 +2706,7 @@ class App:
 
     def hud_update_state(self):
         need = self.hud_need()
+        paused = bool(self.client_paused) and bool(self.cfg.get('auto_hud', True)) and not self.all_enabled_manual()
         hp, qi = (self.cfg.get('hp'), self.cfg.get('qi'))
         bars = ((hp['x'], hp['y'], hp['w'], hp['h']), (qi['x'], qi['y'], qi['w'], qi['h'])) if isinstance(hp, dict) and isinstance(qi, dict) else None
         bar_ov = False
@@ -2335,7 +2719,8 @@ class App:
                         bar_ov = True
         self.hud_state = {
             'need': need,
-            'mon': dict(self.mon) if self.mon else None,
+            'mon': None if (paused or not self.client_found) else (dict(self.mon) if self.mon else None),
+            'paused': paused,
             'bars': bars,
             'template_red': self.template_red,
             'ocr_ready': bool(self.ocr is not None and self.ocr.ready),
@@ -2343,7 +2728,7 @@ class App:
             'excl': self.overlay_rects(),
             'bar_ov_overlap': bar_ov,
         }
-        if need and self.hud_worker is not None:
+        if need and not paused and self.hud_worker is not None:
             self.hud_worker.wake()
 
     def apply_auto_bars(self, data):
@@ -2505,12 +2890,31 @@ class App:
         box = {'left': self.mon['left'] + r['x'], 'top': self.mon['top'] + r['y'], 'width': r['w'], 'height': r['h']}
         return np.array(self.sct.grab(box))
 
+    def grab_region(self, key):
+        r = self.cfg.get(key)
+        if not isinstance(r, dict):
+            return None
+        if not self.client_found and self.cfg.get('auto_hud', True) and not self.all_enabled_manual():
+            return None
+        if not region_fits(r, self.mon):
+            if r.get('source') == 'auto':
+                self.cfg[key] = None
+                if self.hud_reval is not None:
+                    self.hud_reval.discard(key)
+                self.hud_update_state()
+            return None
+        return self.grab(r)
+
     def capture_template(self):
         r = self.cfg.get('icon')
         if not r:
             self.status.set('Mark the icon area first.')
             return
-        rgb = np.ascontiguousarray(self.grab(r)[:, :, :3][:, :, ::-1])
+        img = self.grab_region('icon')
+        if img is None:
+            self.status.set('Icon area is outside the current window.')
+            return
+        rgb = np.ascontiguousarray(img[:, :, :3][:, :, ::-1])
         pil = Image.fromarray(rgb)
         if icon_map(pil) is None:
             self.status.set('No icon found in the marked area.')
@@ -2619,7 +3023,9 @@ class App:
         if not self.templates and r.get('kind') != 'diamond':
             self.icon_var.set('Icon not available')
             return
-        raw_img = self.grab(r)
+        raw_img = self.grab_region('icon')
+        if raw_img is None:
+            return
         if self.frame_no % 4 == 0:
             self.update_icon_preview(raw_img, r.get('kind'))
         if not self.name_buf or now - self.name_buf[-1][0] >= 0.08:
@@ -2687,7 +3093,7 @@ class App:
             elif self.need_absent and now - self.icon_gone_since >= 1.0:
                 self.need_absent = False
             if diamond_hit and not self.diamond_confirmed and self.diamond_encounters == 1:
-                self.icon_var.set('Confirming boss icon (1/2)')
+                self.icon_var.set('Confirming boss icon (1/2) - waiting for 2nd encounter')
             else:
                 self.icon_var.set('Looking for boss icon')
 
@@ -2760,7 +3166,9 @@ class App:
         if w.error or not w.ready:
             return
         if now - self.name_last_job >= NAME_EVERY and w.jobs.qsize() < 2:
-            img = self.grab(r)
+            img = self.grab_region('icon')
+            if img is None:
+                return
             last = self.same.get('icon')
             if last is not None and now - last[1] < SAME_MAX and same_picture(img, last[0]):
                 self.name_last_job = now
@@ -3337,19 +3745,21 @@ class App:
         running = self.tstate == 'run'
         reading = running or (self.tstate == 'done' and self.rec is not None and (not self.rec['finalized']) and (self.rec['read_until'] is not None) and (now <= self.rec['read_until']))
         if reading and self.rec is not None and self.cfg.get('dmg_area') and (now - self.last_dmg_job >= OCR_DMG_EVERY) and (w.jobs.qsize() < 2):
-            if w.submit('dmg', self.grab(self.cfg['dmg_area']), now, self.rec['id']):
+            img = self.grab_region('dmg_area')
+            if img is not None and w.submit('dmg', img, now, self.rec['id']):
                 self.rec['in_flight'] += 1
                 self.last_dmg_job = now
         if self.cfg.get('dps_on') and self.cfg.get('team_area'):
             every = OCR_TEAM_EVERY if running else OCR_TEAM_IDLE
             if now - self.last_team_job >= every and w.jobs.qsize() < 2:
-                img = self.grab(self.cfg['team_area'])
-                last = self.same.get('team')
-                if last is not None and now - last[1] < SAME_MAX and same_picture(img, last[0]):
-                    self.last_team_job = now
-                elif w.submit('team', img, now):
-                    self.last_team_job = now
-                    self.same['team'] = (img, now, False)
+                img = self.grab_region('team_area')
+                if img is not None:
+                    last = self.same.get('team')
+                    if last is not None and now - last[1] < SAME_MAX and same_picture(img, last[0]):
+                        self.last_team_job = now
+                    elif w.submit('team', img, now):
+                        self.last_team_job = now
+                        self.same['team'] = (img, now, False)
         self.ocr_drain()
         self.finalize_tick(now)
 
@@ -3389,9 +3799,11 @@ class App:
         for k in ('hp', 'qi'):
             r = self.cfg[k]
             if r:
-                r.update(calibrate(self.grab(r)))
-                if r.get('source') == 'auto':
-                    auto_updated = True
+                img = self.grab_region(k)
+                if img is not None:
+                    r.update(calibrate(img))
+                    if r.get('source') == 'auto':
+                        auto_updated = True
         if auto_updated:
             self.save_auto_profile()
         self.touch()
@@ -3442,7 +3854,8 @@ class App:
             return False
         r = {'x': int(x0), 'y': int(y0), 'w': int(x1 - x0), 'h': int(y1 - y0), 'source': 'manual'}
         if key in ('hp', 'qi'):
-            r.update(calibrate(self.grab(r)))
+            if region_fits(r, self.mon):
+                r.update(calibrate(self.grab(r)))
             if self.hud_reval is not None:
                 self.hud_reval.discard(key)
         elif key == 'icon':
@@ -3452,6 +3865,11 @@ class App:
             self.team_slots = []
             self.last_team_job = 0.0
         self.cfg[key] = r
+        self.cfg.setdefault('manual_backup', {})[key] = dict(r)
+        if self.all_enabled_manual():
+            self.client_found = True
+            self.client_paused = False
+            self.client_pause_reason = ''
         self.touch()
         self.hud_update_state()
         label = {'icon': 'Icon', 'team_area': 'Team list', 'dmg_area': 'Damage panel'}.get(key, key.upper())
@@ -3484,7 +3902,9 @@ class App:
         r = self.cfg.get('hp')
         if not r or 'f0' not in r:
             return False
-        img = self.grab(r)
+        img = self.grab_region('hp')
+        if img is None:
+            return False
         cand, raw, k = bar_cand(img, r, self.cfg['sens'])
         if cand == 'gone' and self.qi_cand not in (None, 'gone'):
             cand = 'shield'
@@ -3507,7 +3927,9 @@ class App:
         r = self.cfg.get('qi')
         if not r or 'f0' not in r:
             return
-        img = self.grab(r)
+        img = self.grab_region('qi')
+        if img is None:
+            return
         self.qi_cand, raw, k = bar_cand(img, r, self.cfg['sens'])
         self.qi_data = (img, raw, k)
 
@@ -3540,10 +3962,10 @@ class App:
         self.canvas.delete('all')
         if self.poll_tray():
             return True
-        if getattr(self, 'sct', None) is not None and getattr(self, 'ov', None) is not None and now - self.last_client_check >= 1.0 and self.can_switch_client():
+        if getattr(self, 'sct', None) is not None and getattr(self, 'ov', None) is not None and now - self.last_client_check >= 1.0:
             self.last_client_check = now
             try:
-                self.set_client_rect(find_game_client(os.getpid(), self.sct.monitors, self.last_game_hwnd))
+                self.poll_game_client()
             except Exception:
                 pass
         try:
@@ -3606,11 +4028,16 @@ class App:
             self.hud_update_state()
         if (self.rec and self.rec['pending_save']) or any(r['pending_save'] for r in self.pending_recs.values()):
             self.status.set('Finalizing damage…')
+        elif self.client_paused and self.client_pause_reason and now >= self.status_until and self.cfg.get('auto_hud', True) and not self.all_enabled_manual():
+            self.status.set(self.client_pause_reason)
         elif parts and now >= self.status_until:
             note = {'shield': '  (shield phase)', 'gone': '  (bar not visible)'}.get(self.bar_state, '') if has_hp else ''
             self.status.set('  |  '.join(parts) + note)
         elif not has_hp and not parts and now >= self.status_until and self.cfg.get('auto_hud', True):
-            self.status.set('Waiting for clear boss bars')
+            if self.all_enabled_manual():
+                self.status.set('All regions are manual. Click Use auto (all) to use auto-detect.')
+            else:
+                self.status.set('Waiting for clear boss bars')
         return False
 
     def run(self):
