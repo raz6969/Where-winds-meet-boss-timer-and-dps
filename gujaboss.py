@@ -115,6 +115,15 @@ def load_config():
             break
         except Exception:
             continue
+    def _finite(v):
+        if not isinstance(v, (int, float)) or isinstance(v, bool):
+            return None
+        try:
+            f = float(v)
+        except OverflowError:
+            return None
+        return f if math.isfinite(f) else None
+
     for k, dv in DEFAULT.items():
         v = cfg.get(k)
         if isinstance(dv, bool):
@@ -122,7 +131,8 @@ def load_config():
         elif isinstance(dv, int):
             cfg[k] = v if isinstance(v, int) and not isinstance(v, bool) else dv
         elif isinstance(dv, float):
-            cfg[k] = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else dv
+            f = _finite(v)
+            cfg[k] = dv if f is None else f
         elif isinstance(dv, str):
             cfg[k] = v if isinstance(v, str) else dv
         elif isinstance(dv, dict):
@@ -132,7 +142,7 @@ def load_config():
             cfg[k] = None
     if cfg.get('team_box_pos') is not None:
         p = cfg['team_box_pos']
-        if not (isinstance(p, (list, tuple)) and len(p) == 2 and all((isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(float(x)) for x in p))):
+        if not (isinstance(p, (list, tuple)) and len(p) == 2 and all((_finite(x) is not None for x in p))):
             cfg['team_box_pos'] = None
     if loaded is not None:
         for k in ('hp', 'qi', 'icon', 'team_area', 'dmg_area'):
@@ -143,8 +153,8 @@ def load_config():
         cfg['capture_target'].pop('hwnd', None)
 
     def _ver(key, default):
-        v = loaded.get(key, default)
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) else default
+        f = _finite(loaded.get(key, default))
+        return default if f is None else f
 
     if loaded is not None and _ver('cfg_ver', 1) < 2:
         cfg['stop_at_zero'] = False
