@@ -2894,7 +2894,7 @@ class App:
         r = self.cfg.get(key)
         if not isinstance(r, dict):
             return None
-        if not self.client_found and self.cfg.get('auto_hud', True) and not self.all_enabled_manual():
+        if (not self.client_found or self.client_paused) and self.cfg.get('auto_hud', True) and not self.all_enabled_manual():
             return None
         if not region_fits(r, self.mon):
             if r.get('source') == 'auto':
@@ -2912,7 +2912,10 @@ class App:
             return
         img = self.grab_region('icon')
         if img is None:
-            self.status.set('Icon area is outside the current window.')
+            if self.client_paused and self.client_pause_reason:
+                self.status.set(self.client_pause_reason)
+            else:
+                self.status.set('Icon area is outside the current window.')
             return
         rgb = np.ascontiguousarray(img[:, :, :3][:, :, ::-1])
         pil = Image.fromarray(rgb)
