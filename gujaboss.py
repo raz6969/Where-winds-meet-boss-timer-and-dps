@@ -880,7 +880,7 @@ class OcrWorker(threading.Thread):
                 lines = []
             self.out.put((kind, ts, lines, fid))
 
-_SKIP_CLASSES = {'Progman', 'WorkerW', 'Shell_TrayWnd'}
+_SKIP_CLASSES = {'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd'}
 _NON_GAME_EXES = {'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe', 'opera.exe', 'discord.exe', 'code.exe', 'explorer.exe'}
 _NON_GAME_CLASSES = {'Chrome_WidgetWin_1', 'MozillaWindowClass'}
 _GAME_EXE_TAGS = ('wwm', 'wherewindsmeet', 'where_winds_meet')
@@ -987,6 +987,8 @@ def _init_win32_api():
         u32.GetClassNameW.restype = ctypes.c_int
         u32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         u32.GetWindowTextW.restype = ctypes.c_int
+        u32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.GetWindowLongW.restype = ctypes.c_long
         u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u32.GetClientRect.restype = wintypes.BOOL
         u32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
@@ -1050,7 +1052,8 @@ def _enum_win32_windows():
         pt = wintypes.POINT(0, 0)
         if not u32.GetClientRect(hwnd, ctypes.byref(rc)) or not u32.ClientToScreen(hwnd, ctypes.byref(pt)):
             return
-        out.append({'hwnd': int(hwnd), 'pid': int(pid.value), 'cls': buf.value, 'title': tbuf.value, 'exe': get_exe(int(pid.value)), 'visible': True, 'iconic': False, 'cloaked': int(cloaked.value), 'left': int(pt.x), 'top': int(pt.y), 'width': int(rc.right - rc.left), 'height': int(rc.bottom - rc.top)})
+        exstyle = int(u32.GetWindowLongW(hwnd, -20))
+        out.append({'hwnd': int(hwnd), 'pid': int(pid.value), 'cls': buf.value, 'title': tbuf.value, 'exe': get_exe(int(pid.value)), 'exstyle': exstyle, 'visible': True, 'iconic': False, 'cloaked': int(cloaked.value), 'left': int(pt.x), 'top': int(pt.y), 'width': int(rc.right - rc.left), 'height': int(rc.bottom - rc.top)})
 
     def cb(hwnd, _lp):
         try:
@@ -1105,8 +1108,25 @@ def find_game_client(own_pid, monitors, last_hwnd=None, windows=None, fg_hwnd=No
         return max(valid.values(), key=lambda r: r['width'] * r['height'])
     return None
 
+def _obscures_client(w, client, own_pid, c_rect):
+    if not w or not w.get('visible') or w.get('iconic') or w.get('cloaked'):
+        return False
+    if w.get('cls') in _SKIP_CLASSES:
+        return False
+    if (int(w.get('exstyle', 0)) & 0x80020) == 0x80020:
+        return False
+    if w.get('hwnd') == client.get('hwnd'):
+        return False
+    wpid = w.get('pid')
+    if wpid == own_pid or (client.get('pid') is not None and wpid == client.get('pid')):
+        return False
+    ww, wh = (int(w.get('width', 0)), int(w.get('height', 0)))
+    if ww <= 0 or wh <= 0:
+        return False
+    return _rects_overlap(c_rect, (int(w['left']), int(w['top']), ww, wh))
+
 def is_client_obscured(client, fg_hwnd, own_pid, windows=None):
-    if not client or not fg_hwnd or fg_hwnd == client.get('hwnd'):
+    if not client:
         return False
     if windows is None:
         try:
@@ -1115,20 +1135,18 @@ def is_client_obscured(client, fg_hwnd, own_pid, windows=None):
                 fg_hwnd = fg2
         except Exception:
             return False
-    fg = next((w for w in windows if w.get('hwnd') == fg_hwnd), None)
-    if fg is None or not fg.get('visible') or fg.get('iconic') or fg.get('cloaked'):
-        return False
-    if fg.get('cls') in _SKIP_CLASSES:
-        return False
-    fpid = fg.get('pid')
-    if fpid == own_pid or (client.get('pid') is not None and fpid == client.get('pid')):
-        return False
-    fw, fh = (int(fg.get('width', 0)), int(fg.get('height', 0)))
-    if fw <= 0 or fh <= 0:
-        return False
     c_rect = (int(client['left']), int(client['top']), int(client['width']), int(client['height']))
-    f_rect = (int(fg['left']), int(fg['top']), fw, fh)
-    return _rects_overlap(c_rect, f_rect)
+    ch = client.get('hwnd')
+    idx = next((i for i, w in enumerate(windows) if w.get('hwnd') == ch), None)
+    if idx is not None:
+        for w in windows[:idx]:
+            if _obscures_client(w, client, own_pid, c_rect):
+                return True
+    if fg_hwnd and fg_hwnd != ch:
+        fg = next((w for w in windows if w.get('hwnd') == fg_hwnd), None)
+        if fg is not None and _obscures_client(fg, client, own_pid, c_rect):
+            return True
+    return False
 
 def has_right_empty_track(frame, box, paired_box=None):
     x, y, w, h = box
@@ -1507,6 +1525,8 @@ class HudWorker(threading.Thread):
         s = hud_scale(active)
         need = st['need']
         res = (frame.shape[1], frame.shape[0])
+        mon = st.get('mon')
+        mon_t = (int(mon['left']), int(mon['top']), int(mon['width']), int(mon['height'])) if isinstance(mon, dict) else None
         excl_client = st.get('excl') or ()
         excl_active = tuple((ex - ox, ey - oy, ew, eh) for ex, ey, ew, eh in excl_client)
         bars_active = None
@@ -1517,7 +1537,7 @@ class HudWorker(threading.Thread):
                 bars_active = [tuple(locked[0]), tuple(locked[1])]
                 hb = [locked[0][0] + ox, locked[0][1] + oy, locked[0][2], locked[0][3]]
                 qb = [locked[1][0] + ox, locked[1][1] + oy, locked[1][2], locked[1][3]]
-                self._put('bars', {'hp': hb, 'qi': qb, 'hp_img': frame[hb[1]:hb[1] + hb[3], hb[0]:hb[0] + hb[2]].copy(), 'qi_img': frame[qb[1]:qb[1] + qb[3], qb[0]:qb[0] + qb[2]].copy(), 'res': res})
+                self._put('bars', {'hp': hb, 'qi': qb, 'hp_img': frame[hb[1]:hb[1] + hb[3], hb[0]:hb[0] + hb[2]].copy(), 'qi_img': frame[qb[1]:qb[1] + qb[3], qb[0]:qb[0] + qb[2]].copy(), 'res': res, 'mon': mon_t})
             elif last_prop is not None:
                 bars_active = last_prop
         if bars_active is None and st.get('bars'):
@@ -1529,7 +1549,7 @@ class HudWorker(threading.Thread):
             st_ic = self._stable(self.icon_hist, 'type', s)
             if st_ic is not None:
                 bx, by, bw, bh = st_ic['box']
-                self._put('icon', {'type': st_ic['type'], 'box': [bx + ox, by + oy, bw, bh], 'res': res})
+                self._put('icon', {'type': st_ic['type'], 'box': [bx + ox, by + oy, bw, bh], 'res': res, 'mon': mon_t})
         if 'team_area' in need:
             tm = hud_find_team(active)
             self.team_hist.append(tm)
@@ -1539,12 +1559,12 @@ class HudWorker(threading.Thread):
                 stable3 = self._stable(self.team_hist, 'rows', s) is not None
                 crop = frame[box[1]:box[1] + box[3], box[0]:box[0] + box[2]].copy()
                 if crop.size:
-                    self._put('team_prop', {'box': box, 'rows': tm['rows'], 'pitch': tm['pitch'], 'bar_ys': tm['bar_ys'], 'needs_ocr': tm['needs_ocr'], 'stable3': stable3, 'crop': crop, 'scale': s, 'excl': excl_client, 'res': res})
+                    self._put('team_prop', {'box': box, 'rows': tm['rows'], 'pitch': tm['pitch'], 'bar_ys': tm['bar_ys'], 'needs_ocr': tm['needs_ocr'], 'stable3': stable3, 'crop': crop, 'scale': s, 'excl': excl_client, 'res': res, 'mon': mon_t})
         if 'dmg_area' in need and st.get('ocr_ready'):
             px, py = (max(0, aw - round(0.463 * s)), round(0.07 * s))
             patch = active[py:min(ah, round(0.613 * s)), px:, :3].copy()
             if patch.size:
-                self._put('dmg_patch', {'patch': patch, 'frame': active.copy(), 'ox': ox, 'oy': oy, 'px': px, 'py': py, 'scale': s, 'team_count': st.get('team_count'), 'excl': excl_active, 'res': res})
+                self._put('dmg_patch', {'patch': patch, 'frame': active.copy(), 'ox': ox, 'oy': oy, 'px': px, 'py': py, 'scale': s, 'team_count': st.get('team_count'), 'excl': excl_active, 'res': res, 'mon': mon_t})
 
     def run(self):
         if cv2 is None:
@@ -1679,6 +1699,8 @@ class App:
     client_paused = False
     client_pause_reason = ''
     profile_pending = False
+    pause_revalidate = False
+    resume_at = None
     hud_worker = None
     hud_q = None
     hud_state = None
@@ -1768,6 +1790,8 @@ class App:
         self.client_paused = False
         self.client_pause_reason = ''
         self.profile_pending = False
+        self.pause_revalidate = False
+        self.resume_at = None
         if self.can_switch_client():
             try:
                 fg_h, wins = _enum_win32_windows()
@@ -2432,12 +2456,59 @@ class App:
                 self.hud_worker.wake(reset=True)
         return (not same) or was_pending
 
+    def capture_paused(self):
+        return bool((not self.client_found or self.client_paused) and self.cfg.get('auto_hud', True) and not self.all_enabled_manual())
+
+    def discard_stale_hud_work(self):
+        q = self.hud_q
+        if q is not None:
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+        self.hud_team_ocr = None
+        self.hud_dmg_ocr = None
+        if self.hud_worker is not None:
+            self.hud_worker._reset = True
+
+    def on_capture_pause(self):
+        self.pause_revalidate = True
+        self.resume_at = None
+        self.cand = None
+        self.cand_n = 0
+        self.cand_t = 0.0
+        self.gone_since = None
+        self.zero_since = None
+        self.icon_hits = 0
+        self.icon_gone_since = None
+        self.qi_cand = None
+        self.qi_data = None
+        self.name_miss_since = None
+        if isinstance(getattr(self, 'hist', None), dict):
+            self.hist.clear()
+        if isinstance(getattr(self, 'name_buf', None), list):
+            self.name_buf.clear()
+        self.discard_stale_hud_work()
+
+    def _hud_payload_matches(self, data):
+        if not self.mon:
+            return True
+        m = data.get('mon')
+        if m is not None and tuple(m) != (int(self.mon['left']), int(self.mon['top']), int(self.mon['width']), int(self.mon['height'])):
+            return False
+        if data.get('res') and tuple(data['res']) != (self.mon['width'], self.mon['height']):
+            return False
+        return True
+
     def poll_game_client(self, windows=None, fg_hwnd=None):
         if not self.cfg.get('auto_hud', True) or self.all_enabled_manual():
             was_paused = self.client_paused
             self.client_found = True
             self.client_paused = False
             self.client_pause_reason = ''
+            self.pause_revalidate = False
+            self.resume_at = None
             if was_paused:
                 self.hud_update_state()
             return True
@@ -2453,14 +2524,39 @@ class App:
             self.client_found = False
             self.client_paused = True
             self.client_pause_reason = 'Waiting for game window'
+            if not was_paused:
+                self.on_capture_pause()
+            else:
+                self.discard_stale_hud_work()
             self.hud_update_state()
             return False
         self.client_found = True
         if self.can_switch_client():
             self.set_client_rect(client)
+        else:
+            bounds_ok = (self.mon is not None
+                         and int(client['left']) == int(self.mon['left'])
+                         and int(client['top']) == int(self.mon['top'])
+                         and int(client['width']) == int(self.mon['width'])
+                         and int(client['height']) == int(self.mon['height']))
+            hwnd_ok = self.last_game_hwnd is None or client.get('hwnd') == self.last_game_hwnd
+            if not bounds_ok or not hwnd_ok:
+                self.client_paused = True
+                self.client_pause_reason = ('Game window moved or resized (paused; Reset timer to rebind)'
+                                            if not bounds_ok else 'Game window changed (paused; Reset timer to rebind)')
+                if not was_paused:
+                    self.on_capture_pause()
+                else:
+                    self.discard_stale_hud_work()
+                self.hud_update_state()
+                return False
         obscured = is_client_obscured(client, fg_hwnd, os.getpid(), windows=windows)
         self.client_paused = bool(obscured)
         self.client_pause_reason = 'Game window obscured (paused)' if obscured else ''
+        if not was_paused and self.client_paused:
+            self.on_capture_pause()
+        elif self.client_paused:
+            self.discard_stale_hud_work()
         self.hud_update_state()
         if was_paused and not self.client_paused and self.hud_worker is not None:
             self.hud_worker.wake()
@@ -2535,6 +2631,8 @@ class App:
             self.client_found = True
             self.client_paused = False
             self.client_pause_reason = ''
+            self.pause_revalidate = False
+            self.resume_at = None
             self.hud_update_state()
         else:
             if getattr(self, 'sct', None) is not None and not self.all_enabled_manual():
@@ -2657,6 +2755,8 @@ class App:
             self.client_found = True
             self.client_paused = False
             self.client_pause_reason = ''
+            self.pause_revalidate = False
+            self.resume_at = None
         self.touch()
         self.hud_update_state()
         self.set_status('Manual regions restored.')
@@ -2706,7 +2806,7 @@ class App:
 
     def hud_update_state(self):
         need = self.hud_need()
-        paused = bool(self.client_paused) and bool(self.cfg.get('auto_hud', True)) and not self.all_enabled_manual()
+        paused = self.capture_paused()
         hp, qi = (self.cfg.get('hp'), self.cfg.get('qi'))
         bars = ((hp['x'], hp['y'], hp['w'], hp['h']), (qi['x'], qi['y'], qi['w'], qi['h'])) if isinstance(hp, dict) and isinstance(qi, dict) else None
         bar_ov = False
@@ -2719,7 +2819,7 @@ class App:
                         bar_ov = True
         self.hud_state = {
             'need': need,
-            'mon': None if (paused or not self.client_found) else (dict(self.mon) if self.mon else None),
+            'mon': None if paused else (dict(self.mon) if self.mon else None),
             'paused': paused,
             'bars': bars,
             'template_red': self.template_red,
@@ -2732,9 +2832,9 @@ class App:
             self.hud_worker.wake()
 
     def apply_auto_bars(self, data):
-        if not self.cfg.get('auto_hud', True):
+        if not self.cfg.get('auto_hud', True) or self.capture_paused():
             return False
-        if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
+        if not self._hud_payload_matches(data):
             return False
         hb, qb = (data['hp'], data['qi'])
         h_img, q_img = (data['hp_img'], data['qi_img'])
@@ -2763,9 +2863,9 @@ class App:
         return True
 
     def apply_auto_icon(self, data):
-        if not self.cfg.get('auto_hud', True):
+        if not self.cfg.get('auto_hud', True) or self.capture_paused():
             return False
-        if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
+        if not self._hud_payload_matches(data):
             return False
         cur = self.cfg.get('icon')
         if isinstance(cur, dict) and cur.get('source') == 'manual':
@@ -2781,9 +2881,9 @@ class App:
         return True
 
     def on_hud_team(self, lines, ts, meta):
-        if not self.cfg.get('auto_hud', True) or not isinstance(meta, dict):
+        if not self.cfg.get('auto_hud', True) or not isinstance(meta, dict) or self.capture_paused():
             return
-        if meta.get('res') and self.mon and tuple(meta['res']) != (self.mon['width'], self.mon['height']):
+        if not self._hud_payload_matches(meta):
             return
         cur = self.cfg.get('team_area')
         if isinstance(cur, dict) and cur.get('source') == 'manual':
@@ -2813,9 +2913,9 @@ class App:
             self.hud_team_ocr = {'ts': ts, 'box': list(box), 'rows': rows, 'keys': keys}
 
     def on_hud_dmg(self, lines, ts, meta):
-        if not self.cfg.get('auto_hud', True) or not isinstance(meta, dict):
+        if not self.cfg.get('auto_hud', True) or not isinstance(meta, dict) or self.capture_paused():
             return
-        if meta.get('res') and self.mon and tuple(meta['res']) != (self.mon['width'], self.mon['height']):
+        if not self._hud_payload_matches(meta):
             return
         cur = self.cfg.get('dmg_area')
         if isinstance(cur, dict) and cur.get('source') == 'manual':
@@ -2843,6 +2943,13 @@ class App:
         q = self.hud_q
         if q is None:
             return
+        if self.capture_paused():
+            while True:
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    break
+            return
         running = self.tstate == 'run'
         reading = running or (self.tstate == 'done' and self.rec is not None and not self.rec['finalized'] and self.rec['read_until'] is not None and now <= self.rec['read_until'])
         dmg_due = bool(reading and self.rec is not None and self.cfg.get('dmg_area') and now - self.last_dmg_job >= OCR_DMG_EVERY)
@@ -2860,11 +2967,13 @@ class App:
             elif kind == 'team_prop':
                 if not self.cfg.get('auto_hud', True) or self.cfg.get('team_area') is not None:
                     continue
-                if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
+                if not self._hud_payload_matches(data):
                     continue
                 if w is not None and w.ready:
                     if ocr_free and now - self.hud_team_job_t >= 1.0:
                         meta = {k: data[k] for k in ('box', 'bar_ys', 'pitch', 'rows', 'scale', 'excl', 'res')}
+                        if 'mon' in data:
+                            meta['mon'] = data['mon']
                         if w.submit('hud_team', data['crop'], now, meta):
                             self.hud_team_job_t = now
                             ocr_free = w.jobs.qsize() < 2
@@ -2878,10 +2987,12 @@ class App:
             elif kind == 'dmg_patch':
                 if not self.cfg.get('auto_hud', True) or self.cfg.get('dmg_area') is not None:
                     continue
-                if data.get('res') and self.mon and tuple(data['res']) != (self.mon['width'], self.mon['height']):
+                if not self._hud_payload_matches(data):
                     continue
                 if ocr_free and now - self.hud_dmg_job_t >= 1.0:
                     meta = {k: data[k] for k in ('frame', 'ox', 'oy', 'px', 'py', 'scale', 'team_count', 'excl', 'res')}
+                    if 'mon' in data:
+                        meta['mon'] = data['mon']
                     if w.submit('hud_dmg', data['patch'], now, meta):
                         self.hud_dmg_job_t = now
                         ocr_free = w.jobs.qsize() < 2
@@ -2894,7 +3005,7 @@ class App:
         r = self.cfg.get(key)
         if not isinstance(r, dict):
             return None
-        if (not self.client_found or self.client_paused) and self.cfg.get('auto_hud', True) and not self.all_enabled_manual():
+        if self.capture_paused():
             return None
         if not region_fits(r, self.mon):
             if r.get('source') == 'auto':
@@ -3008,6 +3119,9 @@ class App:
         self.final = 0.0
         self.zero_since = None
         self.icon_hits = 0
+        self.last_client_check = 0.0
+        self.pause_revalidate = False
+        self.resume_at = None
         if require_absent:
             self.icon_gone_since = None
             self.need_absent = True
@@ -3196,6 +3310,7 @@ class App:
             self.icon_gone_since = None
         self.icon_hits = 0
         self.zero_since = None
+        self.resume_at = None
         rec = self.rec
         if rec is not None:
             rec['final'] = self.final
@@ -3222,6 +3337,35 @@ class App:
             self.timer_var.set('')
             self.icon_var.set('')
             return None
+        if self.capture_paused():
+            if not self.pause_revalidate:
+                self.on_capture_pause()
+            if self.tstate == 'run':
+                text = fmt_time(now - self.t0)
+            elif self.tstate == 'done':
+                text = fmt_time(self.final)
+            else:
+                self.timer_var.set('')
+                return None
+            self.timer_var.set(text)
+            return text
+        if self.pause_revalidate:
+            if self.resume_at is None:
+                self.resume_at = now
+            if not (self.cfg.get('hp') and 'f0' in self.cfg['hp']):
+                self.pause_revalidate = False
+        if self.pause_revalidate:
+            if self.tstate == 'run':
+                if self.frame_no % 2 == 0:
+                    self.scan_icon(now)
+                text = fmt_time(now - self.t0)
+            elif self.tstate == 'done':
+                text = fmt_time(self.final)
+            else:
+                self.timer_var.set('')
+                return None
+            self.timer_var.set(text)
+            return text
         if self.tstate in ('idle', 'done'):
             if self.frame_no % 2 == 0:
                 self.scan_icon(now)
@@ -3231,6 +3375,7 @@ class App:
                 self.tstate = 'run'
                 self.hp_seen = False
                 self.zero_since = None
+                self.resume_at = None
                 self.icon_last = now
                 self.last_team_job = 0.0
                 self.run_started = now
@@ -3245,7 +3390,7 @@ class App:
             if st == 'fill' and self.last_pct.get('hp', 0.0) > 1.0:
                 self.hp_seen = True
                 self.zero_since = None
-            icon_absent = not self.icon_ready() or now - self.icon_last >= STOP_CONFIRM
+            icon_absent = not self.icon_ready() or (now - self.icon_last >= STOP_CONFIRM and (self.resume_at is None or now - self.resume_at >= STOP_CONFIRM))
             if self.hp_seen:
                 if self.cfg['stop_gone_on'] and st == 'gone' and (self.gone_since is not None):
                     if now - self.gone_since >= STOP_CONFIRM and icon_absent:
@@ -3400,6 +3545,8 @@ class App:
         self.rec_last = 0.0
 
     def rec_sample(self, now):
+        if self.capture_paused() or self.pause_revalidate:
+            return
         if self.rec is None or self.tstate != 'run' or now - self.rec_last < 0.25:
             return
         if len(self.rec['s']) >= 40000:
@@ -3873,6 +4020,8 @@ class App:
             self.client_found = True
             self.client_paused = False
             self.client_pause_reason = ''
+            self.pause_revalidate = False
+            self.resume_at = None
         self.touch()
         self.hud_update_state()
         label = {'icon': 'Icon', 'team_area': 'Team list', 'dmg_area': 'Damage panel'}.get(key, key.upper())
@@ -3896,7 +4045,10 @@ class App:
             self.cand_n += 1
         else:
             self.cand, self.cand_n, self.cand_t = (cand, 1, now)
-        if cand != self.bar_state and self.cand_n >= CONFIRM_TICKS:
+        if (cand != self.bar_state or self.pause_revalidate) and self.cand_n >= CONFIRM_TICKS:
+            if self.pause_revalidate and self.resume_at is None:
+                self.resume_at = self.cand_t
+            self.pause_revalidate = False
             self.bar_state = cand
             self.state_t = self.cand_t
             self.gone_since = self.cand_t if cand == 'gone' else None
@@ -3912,7 +4064,7 @@ class App:
         if cand == 'gone' and self.qi_cand not in (None, 'gone'):
             cand = 'shield'
         self.vote(cand, now)
-        if cand == self.bar_state:
+        if not self.pause_revalidate and cand == self.bar_state:
             if cand == 'fill':
                 self.push('hp', raw)
                 self.hp_fill_last = self.last_pct['hp']
@@ -3937,7 +4089,7 @@ class App:
         self.qi_data = (img, raw, k)
 
     def update_qi(self, has_hp):
-        if self.qi_data is None:
+        if self.qi_data is None or self.pause_revalidate:
             return
         if has_hp and (self.bar_state not in ('fill', 'empty') or self.cand not in ('fill', 'empty')):
             return
@@ -3991,7 +4143,7 @@ class App:
         except Exception:
             log_error('record')
         finalizing = self.rec is not None and self.tstate == 'done' and (not self.rec['finalized'])
-        hide = self.cfg.get('auto_hide', True) and has_hp and (self.bar_state == 'gone') and (self.gone_since is not None) and (now - self.gone_since >= float(self.cfg.get('hide_after', 5.0))) and (not finalizing)
+        hide = self.cfg.get('auto_hide', True) and has_hp and (not self.pause_revalidate) and (self.bar_state == 'gone') and (self.gone_since is not None) and (now - self.gone_since >= float(self.cfg.get('hide_after', 5.0))) and (not finalizing)
         if hide and (not self.hidden) and (self.tstate == 'done'):
             self.reset_timer(now, require_absent=False)
             text = None
@@ -4024,7 +4176,7 @@ class App:
         except Exception:
             log_error('dps')
             self.dps_msg.set('DPS error (see gujaboss_error.log)')
-        if self.hud_reval and self.bar_state == 'fill' and has_hp:
+        if self.hud_reval and self.bar_state == 'fill' and has_hp and (not self.pause_revalidate):
             self.hud_reval.discard('hp')
             self.hud_reval.discard('qi')
         if self.hud_worker is not None and self.frame_no % 6 == 0:
