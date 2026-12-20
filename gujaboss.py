@@ -660,7 +660,7 @@ def build_fight_data(rec, final, hp_color, qi_color):
     if stale:
         when = 'snapshot' if snapshot else 'end'
         notes.append('Uncertain: ' + ', '.join((f'{n} last read {a:.1f} s before the {when}' for n, a in stale.items())))
-    return {'final': final, 'when': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rec['wall'])), 't': [x[0] for x in s], 'hp': [x[1] for x in s], 'qi': [x[2] for x in s], 'dt': [x[0] for x in d], 'team': [round_dps(x[1]) for x in d], 'team_final': round_dps(d[-1][1]) if d else None, 'members': members, 'hp_color': hp_color, 'qi_color': qi_color, 'snapshot': snapshot, 'stale': stale, 'note': '; '.join(notes), 'team_partial': None if snapshot else rec.get('team_partial')}
+    return {'final': final, 'when': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(rec['wall'])), 't': [x[0] for x in s], 'hp': [x[1] for x in s], 'qi': [x[2] for x in s], 'dt': [x[0] for x in d], 'team': [round_dps(x[1]) for x in d], 'team_final': round_dps(d[-1][1]) if d else None, 'members': members, 'hp_color': hp_color, 'qi_color': qi_color, 'snapshot': snapshot, 'stale': stale, 'note': '; '.join(notes), 'team_partial': None if snapshot else rec.get('team_partial'), 'gaps': sorted({round(float(g), 2) for g in (rec.get('gaps') or ()) if float(g) <= final + 1e-06})}
 
 def write_fight_csv(path, data):
     names = [m['name'] for m in data['members']]
@@ -669,8 +669,13 @@ def write_fight_csv(path, data):
     hp, qi = (dict(zip(data['t'], data['hp'])), dict(zip(data['t'], data['qi'])))
     dmap = {t: i for i, t in enumerate(data['dt'])}
     lines = [','.join(('"' + h.replace('"', '""') + '"' for h in head))]
+    gaps = sorted(data.get('gaps') or ())
+    gi = 0
     last_hp = last_qi = None
     for t in times:
+        while gi < len(gaps) and gaps[gi] < t - 1e-09:
+            last_hp = last_qi = None
+            gi += 1
         if t in hp:
             last_hp, last_qi = (hp[t], qi[t])
         row = [f'{t:.2f}', '' if last_hp is None else f'{last_hp:.1f}', '' if last_qi is None else f'{last_qi:.1f}']
@@ -745,8 +750,15 @@ def render_fight_png(path, data):
     if data.get('note'):
         text(L + 300, 72, data['note'], 15, '#ff9f5a')
     f1 = panel(110, 410, 100, 25, 'HP % and Qi %', lambda v: f'{v:.0f}%')
+    gaps = data.get('gaps') or ()
     for key, color, label in (('hp', data['hp_color'], 'HP %'), ('qi', data['qi_color'], 'Qi %')):
-        pts = [f1(t, v) if v is not None else None for t, v in zip(data['t'], data[key])]
+        pts = []
+        prev_t = None
+        for t, v in zip(data['t'], data[key]):
+            if prev_t is not None and any((prev_t - 1e-09 <= g < t - 1e-09 for g in gaps)):
+                pts.append(None)
+            pts.append(f1(t, v) if v is not None else None)
+            prev_t = t
         line(pts, color, 2.2)
     ly = 120
     for color, label in ((data['hp_color'], 'HP %'), (data['qi_color'], 'Qi %')):
@@ -773,7 +785,7 @@ def render_fight_png(path, data):
         ly += 28
     img = img.resize((W, H), Image.LANCZOS)
     img.save(path)
-HTML_TEMPLATE = '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Gujaboss fight</title>\n<style>\n:root{--bg:#0a0a0a;--card:#121212;--gold:#ffd966;--dim:#b0a070;--line:#2a2a2a;--text:#e8e8e8}\n*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 "Segoe UI",system-ui,sans-serif;padding:16px}\nh1{margin:0 0 4px;color:var(--gold);font-size:24px}h2{margin:0 0 8px;color:var(--gold);font-size:16px}\n.sub{color:#d8d8d8;margin-bottom:14px}.card{background:var(--card);border:1px solid #5a4a1a;border-radius:6px;padding:12px;margin-bottom:14px;position:relative}\n.leg{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:8px}.leg span{cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px}\n.leg i{display:inline-block;width:22px;height:4px;border-radius:2px}.leg .off{opacity:.35;text-decoration:line-through}.leg b{color:var(--dim);font-weight:400}\nsvg{width:100%;display:block}text{fill:var(--dim);font-size:12px}\n#tip{position:fixed;pointer-events:none;background:#000d;border:1px solid #5a4a1a;border-radius:4px;padding:6px 8px;font-size:12px;display:none;white-space:nowrap;z-index:9}\n</style></head><body>\n<h1>Gujaboss fight</h1><div class="sub" id="sub"></div>\n<div class="card"><h2>HP % and Qi %</h2><div class="leg" id="leg1"></div><svg id="c1"></svg></div>\n<div class="card"><h2>DPS (damage so far / time)</h2><div class="leg" id="leg2"></div><svg id="c2"></svg></div>\n<div id="tip"></div>\n<script>\nconst D=__DATA__;\nconst PAL=__PAL__;\nconst fm=t=>Math.floor(t/60)+":"+String(Math.floor(t%60)).padStart(2,"0");\nconst nf=v=>(v===null||v===undefined)?"\\u2014":Math.round(v).toLocaleString("en-US");\ndocument.getElementById("sub").textContent=D.when+"  |  duration "+fm(D.final)+"  |  team DPS "+(D.team_final==null&&D.team_partial?"Partial "+nf(D.team_partial.dps)+" ("+D.team_partial.players.join(", ")+")":nf(D.team_final))+(D.note?"  |  "+D.note:"");\nconst S1=[{n:"HP %",c:D.hp_color,v:D.hp,w:2.2,on:true},{n:"Qi %",c:D.qi_color,v:D.qi,w:2.2,on:true}];\nconst S2=[{n:"Team",c:"#ffffff",v:D.team,w:3.4,on:true,f:D.team_final}].concat(D.members.map((m,i)=>({n:m.name,c:PAL[i%PAL.length],v:m.dps,w:2.2,on:true,f:m.final})));\nconst charts=[{svg:"c1",leg:"leg1",x:D.t,S:S1,fixed:100,fmt:v=>v.toFixed(1)+"%",tick:v=>v+"%"},\n              {svg:"c2",leg:"leg2",x:D.dt,S:S2,fixed:0,fmt:nf,tick:nf}];\nfunction ticks(max){if(max===100)return[0,25,50,75,100];const o=[];const m=Math.pow(10,Math.floor(Math.log10(max)));let st=m;for(const k of [1,2,2.5,5,10]){if(max/(k*m)<=5){st=k*m;break}}for(let v=0;v<=max+1e-9;v+=st)o.push(v);return o}\nfunction ttick(f){for(const s of [5,10,15,30,60,120,300,600,1200,3600])if(f/s<=10){const o=[];for(let t=0;t<=f;t+=s)o.push(t);return o}return[0]}\nfunction draw(ch){\n  const svg=document.getElementById(ch.svg),W=Math.max(svg.parentNode.clientWidth-24,500),H=ch.fixed?280:340;\n  const m={l:70,r:16,t:10,b:28},pw=W-m.l-m.r,ph=H-m.t-m.b;\n  let ymax=ch.fixed;if(!ymax){let mx=0;ch.S.forEach(s=>{if(s.on)s.v.forEach(v=>{if(v>mx)mx=v})});ymax=Math.max(mx*1.08,1)}\n  const X=t=>m.l+Math.min(t/D.final,1)*pw,Y=v=>m.t+ph-(v/ymax)*ph;\n  let h=\'<rect x="\'+m.l+\'" y="\'+m.t+\'" width="\'+pw+\'" height="\'+ph+\'" fill="#121212" stroke="#2a2a2a"/>\';\n  ticks(ymax).forEach(v=>{h+=\'<line x1="\'+m.l+\'" x2="\'+(m.l+pw)+\'" y1="\'+Y(v)+\'" y2="\'+Y(v)+\'" stroke="#2a2a2a"/><text x="\'+(m.l-8)+\'" y="\'+(Y(v)+4)+\'" text-anchor="end">\'+ch.tick(v)+\'</text>\'});\n  ttick(D.final).forEach(t=>{h+=\'<line x1="\'+X(t)+\'" x2="\'+X(t)+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#1d1d1d"/><text x="\'+X(t)+\'" y="\'+(H-8)+\'" text-anchor="middle">\'+fm(t)+\'</text>\'});\n  for(let i=ch.S.length-1;i>=0;i--){const s=ch.S[i];if(!s.on)continue;let d="",pen=false;\n    s.v.forEach((v,j)=>{if(v===null||v===undefined){pen=false;return}d+=(pen?"L":"M")+X(ch.x[j]).toFixed(1)+" "+Y(v).toFixed(1);pen=true});\n    h+=\'<path d="\'+d+\'" fill="none" stroke="\'+s.c+\'" stroke-width="\'+s.w+\'" stroke-linejoin="round"/>\'}\n  h+=\'<line id="cur_\'+ch.svg+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#ffd966" stroke-opacity=".5" style="display:none"/>\';\n  svg.setAttribute("viewBox","0 0 "+W+" "+H);svg.setAttribute("height",H);svg.innerHTML=h;\n  svg.onmousemove=e=>{const r=svg.getBoundingClientRect(),x=(e.clientX-r.left)*(W/r.width);\n    if(x<m.l||x>m.l+pw){hide();return}const t=(x-m.l)/pw*D.final;\n    const cur=document.getElementById("cur_"+ch.svg);cur.setAttribute("x1",x);cur.setAttribute("x2",x);cur.style.display="";\n    let tip="<b>"+fm(t)+"</b>";\n    ch.S.forEach(s=>{if(!s.on)return;let bi=-1,bd=1e9;ch.x.forEach((tt,j)=>{const dd=Math.abs(tt-t);if(dd<bd&&s.v[j]!==null&&s.v[j]!==undefined){bd=dd;bi=j}});\n      if(bi>=0)tip+=\'<br><span style="color:\'+s.c+\'">&#9632;</span> \'+s.n+": "+ch.fmt(s.v[bi])});\n    const tp=document.getElementById("tip");tp.innerHTML=tip;tp.style.display="block";tp.style.left=Math.min(e.clientX+14,innerWidth-tp.offsetWidth-8)+"px";tp.style.top=(e.clientY+14)+"px"};\n  svg.onmouseleave=hide;\n}\nfunction hide(){document.getElementById("tip").style.display="none";document.querySelectorAll("line[id^=cur_]").forEach(l=>l.style.display="none")}\nfunction legend(ch){const el=document.getElementById(ch.leg);el.innerHTML="";\n  ch.S.forEach(s=>{const sp=document.createElement("span");if(!s.on)sp.className="off";\n    sp.innerHTML=\'<i style="background:\'+s.c+\'"></i>\'+s.n+(s.f!==undefined?\' <b>\'+nf(s.f)+\'</b>\':\'\');\n    sp.onclick=()=>{s.on=!s.on;legend(ch);draw(ch)};el.appendChild(sp)})}\nfunction all(){charts.forEach(c=>{legend(c);draw(c)})}\naddEventListener("resize",()=>charts.forEach(draw));all();\n</script></body></html>\n'
+HTML_TEMPLATE = '<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">\n<title>Gujaboss fight</title>\n<style>\n:root{--bg:#0a0a0a;--card:#121212;--gold:#ffd966;--dim:#b0a070;--line:#2a2a2a;--text:#e8e8e8}\n*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 "Segoe UI",system-ui,sans-serif;padding:16px}\nh1{margin:0 0 4px;color:var(--gold);font-size:24px}h2{margin:0 0 8px;color:var(--gold);font-size:16px}\n.sub{color:#d8d8d8;margin-bottom:14px}.card{background:var(--card);border:1px solid #5a4a1a;border-radius:6px;padding:12px;margin-bottom:14px;position:relative}\n.leg{display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:8px}.leg span{cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:6px}\n.leg i{display:inline-block;width:22px;height:4px;border-radius:2px}.leg .off{opacity:.35;text-decoration:line-through}.leg b{color:var(--dim);font-weight:400}\nsvg{width:100%;display:block}text{fill:var(--dim);font-size:12px}\n#tip{position:fixed;pointer-events:none;background:#000d;border:1px solid #5a4a1a;border-radius:4px;padding:6px 8px;font-size:12px;display:none;white-space:nowrap;z-index:9}\n</style></head><body>\n<h1>Gujaboss fight</h1><div class="sub" id="sub"></div>\n<div class="card"><h2>HP % and Qi %</h2><div class="leg" id="leg1"></div><svg id="c1"></svg></div>\n<div class="card"><h2>DPS (damage so far / time)</h2><div class="leg" id="leg2"></div><svg id="c2"></svg></div>\n<div id="tip"></div>\n<script>\nconst D=__DATA__;\nconst PAL=__PAL__;\nconst fm=t=>Math.floor(t/60)+":"+String(Math.floor(t%60)).padStart(2,"0");\nconst nf=v=>(v===null||v===undefined)?"\\u2014":Math.round(v).toLocaleString("en-US");\ndocument.getElementById("sub").textContent=D.when+"  |  duration "+fm(D.final)+"  |  team DPS "+(D.team_final==null&&D.team_partial?"Partial "+nf(D.team_partial.dps)+" ("+D.team_partial.players.join(", ")+")":nf(D.team_final))+(D.note?"  |  "+D.note:"");\nconst S1=[{n:"HP %",c:D.hp_color,v:D.hp,w:2.2,on:true},{n:"Qi %",c:D.qi_color,v:D.qi,w:2.2,on:true}];\nconst S2=[{n:"Team",c:"#ffffff",v:D.team,w:3.4,on:true,f:D.team_final}].concat(D.members.map((m,i)=>({n:m.name,c:PAL[i%PAL.length],v:m.dps,w:2.2,on:true,f:m.final})));\nconst charts=[{svg:"c1",leg:"leg1",x:D.t,S:S1,fixed:100,fmt:v=>v.toFixed(1)+"%",tick:v=>v+"%"},\n              {svg:"c2",leg:"leg2",x:D.dt,S:S2,fixed:0,fmt:nf,tick:nf}];\nfunction ticks(max){if(max===100)return[0,25,50,75,100];const o=[];const m=Math.pow(10,Math.floor(Math.log10(max)));let st=m;for(const k of [1,2,2.5,5,10]){if(max/(k*m)<=5){st=k*m;break}}for(let v=0;v<=max+1e-9;v+=st)o.push(v);return o}\nfunction ttick(f){for(const s of [5,10,15,30,60,120,300,600,1200,3600])if(f/s<=10){const o=[];for(let t=0;t<=f;t+=s)o.push(t);return o}return[0]}\nfunction draw(ch){\n  const svg=document.getElementById(ch.svg),W=Math.max(svg.parentNode.clientWidth-24,500),H=ch.fixed?280:340;\n  const m={l:70,r:16,t:10,b:28},pw=W-m.l-m.r,ph=H-m.t-m.b;\n  let ymax=ch.fixed;if(!ymax){let mx=0;ch.S.forEach(s=>{if(s.on)s.v.forEach(v=>{if(v>mx)mx=v})});ymax=Math.max(mx*1.08,1)}\n  const X=t=>m.l+Math.min(t/D.final,1)*pw,Y=v=>m.t+ph-(v/ymax)*ph;\n  let h=\'<rect x="\'+m.l+\'" y="\'+m.t+\'" width="\'+pw+\'" height="\'+ph+\'" fill="#121212" stroke="#2a2a2a"/>\';\n  ticks(ymax).forEach(v=>{h+=\'<line x1="\'+m.l+\'" x2="\'+(m.l+pw)+\'" y1="\'+Y(v)+\'" y2="\'+Y(v)+\'" stroke="#2a2a2a"/><text x="\'+(m.l-8)+\'" y="\'+(Y(v)+4)+\'" text-anchor="end">\'+ch.tick(v)+\'</text>\'});\n  ttick(D.final).forEach(t=>{h+=\'<line x1="\'+X(t)+\'" x2="\'+X(t)+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#1d1d1d"/><text x="\'+X(t)+\'" y="\'+(H-8)+\'" text-anchor="middle">\'+fm(t)+\'</text>\'});\n  for(let i=ch.S.length-1;i>=0;i--){const s=ch.S[i];if(!s.on)continue;let d="",pen=false;\n    s.v.forEach((v,j)=>{if(ch.fixed&&j>0&&(D.gaps||[]).some(g=>ch.x[j-1]-1e-9<=g&&g<ch.x[j]-1e-9))pen=false;if(v===null||v===undefined){pen=false;return}d+=(pen?"L":"M")+X(ch.x[j]).toFixed(1)+" "+Y(v).toFixed(1);pen=true});\n    h+=\'<path d="\'+d+\'" fill="none" stroke="\'+s.c+\'" stroke-width="\'+s.w+\'" stroke-linejoin="round"/>\'}\n  h+=\'<line id="cur_\'+ch.svg+\'" y1="\'+m.t+\'" y2="\'+(m.t+ph)+\'" stroke="#ffd966" stroke-opacity=".5" style="display:none"/>\';\n  svg.setAttribute("viewBox","0 0 "+W+" "+H);svg.setAttribute("height",H);svg.innerHTML=h;\n  svg.onmousemove=e=>{const r=svg.getBoundingClientRect(),x=(e.clientX-r.left)*(W/r.width);\n    if(x<m.l||x>m.l+pw){hide();return}const t=(x-m.l)/pw*D.final;\n    const cur=document.getElementById("cur_"+ch.svg);cur.setAttribute("x1",x);cur.setAttribute("x2",x);cur.style.display="";\n    let tip="<b>"+fm(t)+"</b>";\n    ch.S.forEach(s=>{if(!s.on)return;let bi=-1,bd=1e9;ch.x.forEach((tt,j)=>{const dd=Math.abs(tt-t);if(dd<bd&&s.v[j]!==null&&s.v[j]!==undefined){bd=dd;bi=j}});\n      if(bi>=0)tip+=\'<br><span style="color:\'+s.c+\'">&#9632;</span> \'+s.n+": "+ch.fmt(s.v[bi])});\n    const tp=document.getElementById("tip");tp.innerHTML=tip;tp.style.display="block";tp.style.left=Math.min(e.clientX+14,innerWidth-tp.offsetWidth-8)+"px";tp.style.top=(e.clientY+14)+"px"};\n  svg.onmouseleave=hide;\n}\nfunction hide(){document.getElementById("tip").style.display="none";document.querySelectorAll("line[id^=cur_]").forEach(l=>l.style.display="none")}\nfunction legend(ch){const el=document.getElementById(ch.leg);el.innerHTML="";\n  ch.S.forEach(s=>{const sp=document.createElement("span");if(!s.on)sp.className="off";\n    sp.innerHTML=\'<i style="background:\'+s.c+\'"></i>\'+s.n+(s.f!==undefined?\' <b>\'+nf(s.f)+\'</b>\':\'\');\n    sp.onclick=()=>{s.on=!s.on;legend(ch);draw(ch)};el.appendChild(sp)})}\nfunction all(){charts.forEach(c=>{legend(c);draw(c)})}\naddEventListener("resize",()=>charts.forEach(draw));all();\n</script></body></html>\n'
 
 def write_fight_html(path, data):
     payload = json.dumps(data, ensure_ascii=False).replace('</', '<\\/')
@@ -1701,6 +1713,7 @@ class App:
     profile_pending = False
     pause_revalidate = False
     resume_at = None
+    pct_stale = None
     hud_worker = None
     hud_q = None
     hud_state = None
@@ -1792,6 +1805,7 @@ class App:
         self.profile_pending = False
         self.pause_revalidate = False
         self.resume_at = None
+        self.pct_stale = set()
         if self.can_switch_client():
             try:
                 fg_h, wins = _enum_win32_windows()
@@ -2475,6 +2489,11 @@ class App:
     def on_capture_pause(self):
         self.pause_revalidate = True
         self.resume_at = None
+        self.pct_stale = {'hp', 'qi'}
+        if self.rec is not None and self.tstate == 'run':
+            ts = [x[0] for x in self.rec['s'][-1:]] + [x[0] for x in self.rec['d'][-1:]]
+            if ts:
+                self.rec.setdefault('gaps', []).append(max(ts))
         self.cand = None
         self.cand_n = 0
         self.cand_t = 0.0
@@ -2509,6 +2528,7 @@ class App:
             self.client_pause_reason = ''
             self.pause_revalidate = False
             self.resume_at = None
+            self.pct_stale = set()
             if was_paused:
                 self.hud_update_state()
             return True
@@ -2633,6 +2653,7 @@ class App:
             self.client_pause_reason = ''
             self.pause_revalidate = False
             self.resume_at = None
+            self.pct_stale = set()
             self.hud_update_state()
         else:
             if getattr(self, 'sct', None) is not None and not self.all_enabled_manual():
@@ -2757,6 +2778,7 @@ class App:
             self.client_pause_reason = ''
             self.pause_revalidate = False
             self.resume_at = None
+            self.pct_stale = set()
         self.touch()
         self.hud_update_state()
         self.set_status('Manual regions restored.')
@@ -3122,6 +3144,7 @@ class App:
         self.last_client_check = 0.0
         self.pause_revalidate = False
         self.resume_at = None
+        self.pct_stale = set()
         if require_absent:
             self.icon_gone_since = None
             self.need_absent = True
@@ -3540,9 +3563,11 @@ class App:
             'folder': None, 'in_flight': 0,
             'dmg': {}, 'dmg_rej': {}, 'dmg_t': {}, 'dmg_trunc': set(),
             'dmg_raw': {}, 'dps': {}, 'key_slot': {}, 'team_dps': None,
-            'roster': self.team_roster(), 'unsure': [], 'dmg_sample_t': None, 'dmg_full': {},
+            'roster': self.team_roster(), 'unsure': [], 'dmg_sample_t': None, 'dmg_full': {}, 'gaps': [],
         }
         self.rec_last = 0.0
+        if not self.capture_paused():
+            self.pct_stale = set()
 
     def rec_sample(self, now):
         if self.capture_paused() or self.pause_revalidate:
@@ -3552,8 +3577,9 @@ class App:
         if len(self.rec['s']) >= 40000:
             return
         self.rec_last = now
-        hp = round(self.last_pct['hp'], 1) if self.cfg.get('hp') and 'hp' in self.last_pct else None
-        qi = round(self.last_pct['qi'], 1) if self.cfg.get('qi') and 'qi' in self.last_pct else None
+        stale = self.pct_stale or ()
+        hp = round(self.last_pct['hp'], 1) if self.cfg.get('hp') and 'hp' in self.last_pct and 'hp' not in stale else None
+        qi = round(self.last_pct['qi'], 1) if self.cfg.get('qi') and 'qi' in self.last_pct and 'qi' not in stale else None
         self.rec['s'].append((max(0.0, float(now - self.t0)), hp, qi))
 
     def rec_dps(self, t, rec=None, is_final=False, keys=None, fresh=True):
@@ -4016,12 +4042,15 @@ class App:
             self.last_team_job = 0.0
         self.cfg[key] = r
         self.cfg.setdefault('manual_backup', {})[key] = dict(r)
+        if key in ('hp', 'qi') and self.pct_stale:
+            self.pct_stale.discard(key)
         if self.all_enabled_manual():
             self.client_found = True
             self.client_paused = False
             self.client_pause_reason = ''
             self.pause_revalidate = False
             self.resume_at = None
+            self.pct_stale = set()
         self.touch()
         self.hud_update_state()
         label = {'icon': 'Icon', 'team_area': 'Team list', 'dmg_area': 'Damage panel'}.get(key, key.upper())
@@ -4039,6 +4068,8 @@ class App:
         hist.append(value)
         del hist[:-5]
         self.last_pct[key] = float(np.median(hist))
+        if self.pct_stale:
+            self.pct_stale.discard(key)
 
     def vote(self, cand, now):
         if cand == self.cand:
@@ -4071,6 +4102,8 @@ class App:
             elif cand == 'empty' and self.hp_fill_last <= HP_ZERO_MAX:
                 self.hist['hp'] = [0.0]
                 self.last_pct['hp'] = 0.0
+                if self.pct_stale:
+                    self.pct_stale.discard('hp')
         if self.frame_no % 4 == 0:
             self.prev_imgs['hp'] = preview_image(img, k)
             self.prev_hp.configure(image=self.prev_imgs['hp'], width=PREVIEW_W)
