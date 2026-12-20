@@ -78,6 +78,7 @@ OCR_TEAM_EVERY = 4.0
 OCR_TEAM_IDLE = 10.0
 DONE_READ = 4.0
 FINALIZE_GRACE = 1.5
+QUIT_WAIT = 0.5
 STATUS_HOLD = 4.0
 BOX_KEY = '#010101'
 BG = '#0a0a0a'
@@ -1320,14 +1321,22 @@ class App:
         self.save_job = self.root.after(300, lambda: save_config(self.cfg))
 
     def quit(self):
-        now = time.perf_counter()
+        recs = {}
         for rec in list(self.pending_recs.values()) + ([self.rec] if self.rec else []):
             if rec.get('pending_save'):
-                rec['pending_save'] = False
-                rec['stop_save_at'] = None
-                rec['finalized'] = rec['final'] is not None
-                self.pending_recs.pop(rec['id'], None)
-                self.write_fight(rec, rec['final'] if rec['final'] is not None else max(now - rec['t0'], 0.1), now)
+                recs[rec['id']] = rec
+        self.ocr_drain()
+        stop_at = time.monotonic() + QUIT_WAIT
+        while isinstance(self.ocr, threading.Thread) and self.ocr.is_alive() and any((r['in_flight'] > 0 for r in recs.values())) and time.monotonic() < stop_at:
+            time.sleep(0.02)
+            self.ocr_drain()
+        now = time.perf_counter()
+        for rec in recs.values():
+            rec['pending_save'] = False
+            rec['stop_save_at'] = None
+            rec['finalized'] = rec['final'] is not None
+            self.pending_recs.pop(rec['id'], None)
+            self.write_fight(rec, rec['final'] if rec['final'] is not None else max(now - rec['t0'], 0.1), now)
         save_config(self.cfg)
         if self.ocr is not None:
             try:
@@ -1732,11 +1741,10 @@ class App:
     def can_read_dmg(self):
         return bool(self.ocr_enabled and (self.cfg.get('dps_on') or self.cfg.get('team_box_on')) and self.cfg.get('dmg_area') and not (self.ocr and self.ocr.error))
 
-    def stop_pending(self, now):
+    def stop_pending(self):
         r = self.rec
         return (self.tstate == 'run' and r is not None and self.hp_seen and bool(self.cfg.get('stop_gone_on'))
-                and self.bar_state == 'gone' and self.gone_since is not None and self.gone_since >= r['run_started']
-                and (not self.icon_ready() or now - self.icon_last >= 0.5))
+                and self.bar_state == 'gone' and self.gone_since is not None and self.gone_since >= r['run_started'])
 
     def find_rec(self, fid):
         if fid is None or (self.rec is not None and self.rec['id'] == fid):
@@ -1851,7 +1859,7 @@ class App:
         now = time.perf_counter() if now is None else now
         cur = self.rec
         if cur is not None and cur['pending_save'] and cur['final'] is None:
-            if self.tstate != 'run' or not self.stop_pending(now) or (cur['stop_save_at'] is not None and now - cur['stop_save_at'] >= STOP_CONFIRM + 0.5):
+            if self.tstate != 'run' or not self.stop_pending() or (cur['stop_save_at'] is not None and now - cur['stop_save_at'] >= STOP_CONFIRM + 0.5):
                 cur['pending_save'] = False
                 cur['stop_save_at'] = None
                 self.write_fight(cur, max(now - cur['t0'], 0.1), now)
@@ -1882,7 +1890,7 @@ class App:
                 return
             final = rec['final']
         elif self.tstate == 'run':
-            if self.stop_pending(now) and self.can_read_dmg():
+            if self.stop_pending() and self.can_read_dmg():
                 rec['pending_save'] = True
                 if rec['stop_save_at'] is None:
                     rec['stop_save_at'] = now
@@ -1964,12 +1972,14 @@ class App:
                 return part[0]
         return best if best is not None else dkey
 
-    def accept_damage(self, rec, key, val, ts):
+    def accept_damage(self, rec, key, val, ts, is_final=False):
         dmg, dmg_t, dmg_rej = (rec['dmg'], rec['dmg_t'], rec['dmg_rej'])
         prev = dmg.get(key)
         if prev is None:
             dmg[key] = val
             dmg_t[key] = ts
+            return
+        if is_final and val < prev:
             return
         dt = min(max(ts - dmg_t.get(key, ts), 1.0), 2.0)
         cap = prev + max(prev * 0.6, 80000) * dt
@@ -2011,7 +2021,7 @@ class App:
                 rec['dmg_trunc'].add(k)
             if not r['trunc'] or k not in rec['dmg_raw']:
                 rec['dmg_raw'][k] = r['raw']
-            self.accept_damage(rec, k, r['value'], ts)
+            self.accept_damage(rec, k, r['value'], ts, is_final)
             keys.append(k)
         new = {keys[i]: sid for i, sid in assign.items()}
         variants = dict(self.team_names())
