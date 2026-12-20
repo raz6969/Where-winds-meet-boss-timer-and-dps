@@ -13,6 +13,7 @@ import tkinter.font as tkfont
 import webbrowser
 from tkinter import colorchooser
 from collections import Counter, deque
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import mss
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
@@ -82,6 +83,7 @@ OCR_TEAM_IDLE = 10.0
 DONE_READ = 4.0
 FINALIZE_GRACE = 1.5
 QUIT_WAIT = 0.5
+CLIENT_POLL_EVERY = 0.25
 DMG_STALE = 2.5
 AMBIG_MARGIN = 0.08
 ID_THR = 0.8
@@ -119,6 +121,8 @@ def load_config():
         cfg['auto_profiles'] = {}
     if cfg.get('capture_target') is not None and not isinstance(cfg.get('capture_target'), dict):
         cfg['capture_target'] = None
+    if isinstance(cfg.get('capture_target'), dict):
+        cfg['capture_target'].pop('hwnd', None)
     if loaded is not None and loaded.get('cfg_ver', 1) < 2:
         cfg['stop_at_zero'] = False
     if loaded is not None and 'auto_hide' not in loaded:
@@ -465,7 +469,7 @@ def id_score(a, a_trunc, b, b_trunc):
     if not a or not b:
         return 0.0
     n = min(len(a), len(b))
-    if a_trunc or b_trunc or (n >= 4 and (a.startswith(b) or b.startswith(a))):
+    if a_trunc or b_trunc:
         return difflib.SequenceMatcher(None, a[:n], b[:n]).ratio() if n >= 2 else 0.0
     return difflib.SequenceMatcher(None, a, b).ratio()
 
@@ -500,6 +504,8 @@ def match_unique(sc, exact, thr):
             out[i] = j
     return (out, unsure)
 
+_DMG_MULT = {'k': 1000, 'm': 1000000, 'b': 1000000000, '万': 10000, '亿': 100000000, '萬': 10000, '億': 100000000}
+
 def parse_damage(text):
     t = (text or '').strip().replace(' ', '')
     if re.fullmatch('\\d{1,3}(?:[.,]\\d{3})+', t):
@@ -507,46 +513,81 @@ def parse_damage(text):
     m = re.fullmatch('(\\d+(?:[.,]\\d+)?)([kKmMbB\\u4e07\\u4ebf\\u842c\\u5104])?', t)
     if not m:
         return None
-    num = float(m.group(1).replace(',', '.'))
-    mult = {'k': 1000.0, 'm': 1000000.0, 'b': 1000000000.0, '万': 10000.0, '亿': 100000000.0, '萬': 10000.0, '億': 100000000.0}.get((m.group(2) or '').lower(), 1)
-    return int(num * mult)
-_NUM_TAIL = re.compile('^(.*?[A-Za-z\\u4e00-\\u9fff\\u2026\\.])\\s*(\\d[\\d,\\.]*\\s*[kKmMbB\\u4e07\\u4ebf\\u842c\\u5104]?)\\s*$')
-_HEADER_KEYS = (name_key('Total Damage'), name_key('伤害总量'), name_key('傷害總量'))
+    try:
+        num = Decimal(m.group(1).replace(',', '.'))
+    except InvalidOperation:
+        return None
+    mult = _DMG_MULT.get((m.group(2) or '').lower(), 1)
+    return int((num * mult).to_integral_value(rounding=ROUND_HALF_UP))
+_HEADER_EXACT = ('totaldamage', '伤害总量', '傷害總量')
+_NUM_SPACE_TAIL = re.compile('^(.+)\\s+(\\d[\\d,\\.]*\\s*[kKmMbB\\u4e07\\u4ebf\\u842c\\u5104]?)\\s*$')
+_NUM_ELLIPSIS_TAIL = re.compile('^(.*?(?:\\u2026|\\.\\.\\.))(\\d[\\d,\\.]*[kKmMbB\\u4e07\\u4ebf\\u842c\\u5104]?)\\s*$')
+_NUM_GLUED_TAIL = re.compile('^(.*?[A-Za-z\\u4e00-\\u9fff\\u2026\\.])(\\d{1,3}(?:,\\d{3})+|\\d+(?:[.,]\\d+)?[kKmMbB\\u4e07\\u4ebf\\u842c\\u5104])\\s*$')
+
+def _is_exact_header(text):
+    return re.sub('[\\W_]+', '', (text or '').lower()) in _HEADER_EXACT
+
+def _is_fuzzy_header(text):
+    if _is_exact_header(text):
+        return True
+    parts = [p for p in re.split('\\s+', (text or '').strip()) if p]
+    if len(parts) == 2:
+        a = re.sub('[\\W_]+', '', parts[0].lower())
+        b = re.sub('[\\W_]+', '', parts[1].lower())
+        if a and b and difflib.SequenceMatcher(None, a, 'total').ratio() >= 0.8 and difflib.SequenceMatcher(None, b, 'damage').ratio() >= 0.8:
+            return True
+    k = re.sub('[\\W_]+', '', (text or '').lower())
+    return any((difflib.SequenceMatcher(None, k, hk).ratio() >= 0.75 for hk in ('伤害总量', '傷害總量')))
+
+def _split_joined_damage(text):
+    t = (text or '').strip()
+    for pat in (_NUM_SPACE_TAIL, _NUM_ELLIPSIS_TAIL, _NUM_GLUED_TAIL):
+        m = pat.match(t)
+        if m:
+            name, num_txt = (m.group(1).strip(), m.group(2).strip())
+            val = parse_damage(num_txt)
+            if val is not None and sum((c.isalpha() for c in name)) >= 2 and (not _is_exact_header(name)):
+                return (name, num_txt, val)
+    return None
 
 def parse_damage_rows(lines):
-    names, nums = ([], [])
+    nums, other = ([], [])
     for ln in lines:
         t = ln['text'].strip()
-        if not t:
+        if not t or _is_exact_header(t):
             continue
         v = parse_damage(t)
         if v is not None:
             nums.append(dict(ln, value=v))
-            continue
-        m = _NUM_TAIL.match(t)
-        if m and parse_damage(m.group(2)) is not None and (sum((c.isalpha() for c in m.group(1))) >= 2):
-            names.append(dict(ln, text=m.group(1).strip()))
-            nums.append(dict(ln, text=m.group(2), value=parse_damage(m.group(2)), x0=ln['x1'] - 1))
-            continue
-        if sum((ch.isalpha() for ch in t)) >= 2:
-            names.append(ln)
-    names = [n for n in names if max((difflib.SequenceMatcher(None, name_key(n['text']), hk).ratio() for hk in _HEADER_KEYS)) < 0.8]
+        else:
+            other.append(ln)
     rows, used = ([], set())
     for nm in sorted(nums, key=lambda d: d['y0'] + d['y1']):
         yc = (nm['y0'] + nm['y1']) / 2
         best, bd = (None, None)
-        for i, n in enumerate(names):
-            if i in used:
+        for i, n in enumerate(other):
+            t = n['text'].strip()
+            if i in used or sum((ch.isalpha() for ch in t)) < 2 or n['x0'] >= nm['x0']:
                 continue
+            h = max(n['y1'] - n['y0'], nm['y1'] - nm['y0'])
             dy = abs((n['y0'] + n['y1']) / 2 - yc)
-            tol = max(n['y1'] - n['y0'], nm['y1'] - nm['y0']) * 0.9
-            if dy <= tol and n['x0'] < nm['x0'] and (bd is None or dy < bd):
+            if dy > h * 0.9 or (dy > h * 0.45 and _is_fuzzy_header(t)):
+                continue
+            if bd is None or dy < bd:
                 best, bd = (i, dy)
         if best is None:
             continue
         used.add(best)
-        raw = names[best]['text'].strip()
+        raw = other[best]['text'].strip()
         rows.append({'raw': raw, 'key': name_key(raw), 'trunc': raw.endswith(('.', '…')), 'value': nm['value'], 'yc': yc})
+    for i, ln in enumerate(other):
+        if i in used:
+            continue
+        sp = _split_joined_damage(ln['text'])
+        if sp is None:
+            continue
+        raw = sp[0]
+        rows.append({'raw': raw, 'key': name_key(raw), 'trunc': raw.endswith(('.', '…')), 'value': sp[2], 'yc': (ln['y0'] + ln['y1']) / 2})
     rows.sort(key=lambda r: r['yc'])
     return rows
 
@@ -893,8 +934,9 @@ class OcrWorker(threading.Thread):
             self.out.put((kind, ts, lines, fid))
 
 _SKIP_CLASSES = {'Progman', 'WorkerW', 'Shell_TrayWnd', 'Shell_SecondaryTrayWnd'}
-_NON_GAME_EXES = {'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe', 'opera.exe', 'discord.exe', 'code.exe', 'explorer.exe'}
-_NON_GAME_CLASSES = {'Chrome_WidgetWin_1', 'MozillaWindowClass'}
+_NON_GAME_EXES = {'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe', 'opera.exe', 'discord.exe', 'code.exe', 'explorer.exe', 'notepad.exe', 'notepad++.exe', 'wordpad.exe', 'winword.exe', 'obsidian.exe', 'sublime_text.exe', 'wt.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'vlc.exe', 'mpv.exe', 'obs64.exe', 'mspaint.exe', 'msedgewebview2.exe'}
+_NON_GAME_CLASSES = {'Chrome_WidgetWin_1', 'MozillaWindowClass', 'Notepad', 'Notepad++', 'CabinetWClass', 'ApplicationFrameWindow', 'ConsoleWindowClass', 'CASCADIA_HOSTING_WINDOW_CLASS'}
+_NON_GAME_STEM_TAGS = ('launcher', 'updater', 'patcher', 'installer', 'setup', 'uninstall', 'crash', 'report', 'helper', 'anticheat')
 _GAME_EXE_TAGS = ('wwm', 'wherewindsmeet', 'where_winds_meet')
 _GAME_TITLE_TAGS = ('where winds meet', '燕雲十六聲', '燕云十六声')
 
@@ -956,14 +998,14 @@ def is_game_window(win):
     exe = (win.get('exe') or '').strip().lower()
     cls = (win.get('cls') or '').strip()
     title = (win.get('title') or '').strip().lower()
-    if exe in _NON_GAME_EXES:
+    if exe in _NON_GAME_EXES or cls in _NON_GAME_CLASSES:
         return False
     stem = os.path.splitext(exe)[0]
+    if stem and any((bad in stem for bad in _NON_GAME_STEM_TAGS)):
+        return False
     if stem and any((tag in stem for tag in _GAME_EXE_TAGS)):
         return True
-    if cls not in _NON_GAME_CLASSES and any((tag in title for tag in _GAME_TITLE_TAGS)):
-        return True
-    return False
+    return title in _GAME_TITLE_TAGS
 
 def _valid_client(win, own_pid):
     if not win.get('visible') or win.get('iconic') or win.get('cloaked'):
@@ -1077,6 +1119,16 @@ def _enum_win32_windows():
     u32.EnumWindows(_WIN32_ENUM_CB(cb), 0)
     return (int(fg) if fg else None, out)
 
+def _foreground_hwnd():
+    if os.name != 'nt':
+        return None
+    try:
+        u32, _dwm = _init_win32_api()
+        fg = u32.GetForegroundWindow()
+        return int(fg) if fg else None
+    except Exception:
+        return None
+
 def _target_match_rank(win, target):
     texe = (target.get('exe') or '').strip().lower()
     tcls = (target.get('cls') or '').strip()
@@ -1106,11 +1158,16 @@ def find_game_client(own_pid, monitors, last_hwnd=None, windows=None, fg_hwnd=No
         matched = {h: (rk, r) for h, r in all_valid.items() for rk in (_target_match_rank(r, target),) if rk > 0}
         if not matched:
             return None
-        if last_hwnd in matched:
-            return matched[last_hwnd][1]
-        if fg_hwnd in matched:
-            return matched[fg_hwnd][1]
-        return max(matched.values(), key=lambda x: (x[0], x[1]['width'] * x[1]['height']))[1]
+        thwnd = target.get('hwnd')
+        if thwnd is not None and thwnd in matched:
+            return matched[thwnd][1]
+        best_rk = max((rk for rk, _ in matched.values()))
+        top = {h: r for h, (rk, r) in matched.items() if rk == best_rk}
+        if last_hwnd in top:
+            return top[last_hwnd]
+        if fg_hwnd in top:
+            return top[fg_hwnd]
+        return max(top.values(), key=lambda r: r['width'] * r['height'])
     valid = {h: r for h, r in all_valid.items() if is_game_window(r)}
     if fg_hwnd in valid:
         return valid[fg_hwnd]
@@ -1176,6 +1233,8 @@ def has_right_empty_track(frame, box, paired_box=None):
     col_med = np.median(luma, axis=0)
     col_std = luma.std(axis=0)
     dark = (col_med < 72.0) & (col_std < 14.0)
+    if gap >= 2 and len(dark) >= gap and bool(dark[:gap].all()) and float(np.ptp(col_med[:gap])) <= 20.0:
+        return True
     if dark[0]:
         start = 0
     elif len(dark) > 1 and dark[1] and col_med[0] < 90.0 and col_med[0] - col_med[1] < 25.0:
@@ -1393,7 +1452,7 @@ def hud_find_team(frame):
 
 def hud_damage_geometry(frame, words, team_count=None, excl=()):
     s = hud_scale(frame)
-    headers, numbers, name_tokens = ([], [], [])
+    headers, numbers, name_tokens, other = ([], [], [], [])
     for x0, y0, x1, y1, text, conf in words:
         if conf < 0.55:
             continue
@@ -1407,12 +1466,17 @@ def hud_damage_geometry(frame, words, team_count=None, excl=()):
         if parse_damage(text) is not None:
             numbers.append((x1, cy, x0))
             continue
-        m = _NUM_TAIL.match(text.strip())
-        if m and parse_damage(m.group(2)) is not None and sum((c.isalpha() for c in m.group(1))) >= 2:
+        other.append((x0, y0, x1, y1, cy, text))
+    for x0, y0, x1, y1, cy, text in other:
+        named = sum((ch.isalpha() for ch in text)) >= 2
+        if any((abs(ny - cy) <= max(6.0, 0.9 * (y1 - y0)) and x0 < nleft for _nr, ny, nleft in numbers)):
+            if named:
+                name_tokens.append((x0, cy, x1))
+            continue
+        if _split_joined_damage(text) is not None:
             name_tokens.append((x0, cy, x1 - 1))
             numbers.append((x1, cy, x1 - 1))
-            continue
-        if sum((ch.isalpha() for ch in text)) >= 2:
+        elif named:
             name_tokens.append((x0, cy, x1))
     if len(headers) != 1:
         return None
@@ -1431,8 +1495,10 @@ def hud_damage_geometry(frame, words, team_count=None, excl=()):
             if team_count and len(rows) == team_count - 1 and len(rows) >= 4:
                 pitch = (rows[-1][0] - hy) / team_count
                 slots = [round((y - hy) / pitch) for y, _, _ in rows]
-                if slots[0] == 1 and len(set(slots)) == len(rows) and all((abs(y - hy - n * pitch) < 0.20 * pitch for n, (y, _, _) in zip(slots, rows))):
+                if 0.024 * s < pitch < 0.070 * s and slots[0] == 1 and slots[-1] == team_count and len(set(slots)) == len(rows) and all((abs(y - hy - n * pitch) < 0.20 * pitch for n, (y, _, _) in zip(slots, rows))):
                     return {'rows': team_count, 'geometry_only': True, 'box': hud_rect(frame, min(hx - 0.25 * pitch, r - 5.65 * pitch), hy + 0.48 * pitch, max((v for _, v, _ in rows)) + 0.32 * pitch, rows[-1][0] + 0.5 * pitch)}
+            if team_count and len(rows) < team_count:
+                continue
             pitch = float(np.median(np.diff([hy] + [y for y, _, _ in rows])))
             if not 0.024 * s < pitch < 0.070 * s or abs(step - pitch) > 0.26 * pitch:
                 continue
@@ -1440,6 +1506,8 @@ def hud_damage_geometry(frame, words, team_count=None, excl=()):
                 continue
             return {'rows': len(rows), 'box': hud_rect(frame, min(hx - 0.25 * pitch, r - 5.65 * pitch), hy + 0.48 * pitch, max((v for _, v, _ in rows)) + 0.32 * pitch, rows[-1][0] + 0.5 * pitch)}
         if len(rows) == 2:
+            if team_count and team_count > 2:
+                continue
             pitch = float(np.median(np.diff([hy] + [y for y, _, _ in rows])))
             if not 0.024 * s < pitch < 0.070 * s or abs(step - pitch) > 0.26 * pitch:
                 continue
@@ -1542,14 +1610,27 @@ class HudWorker(threading.Thread):
         excl_client = st.get('excl') or ()
         excl_active = tuple((ex - ox, ey - oy, ew, eh) for ex, ey, ew, eh in excl_client)
         bars_active = None
-        if ('hp' in need or 'qi' in need) and not st.get('bar_ov_overlap'):
+        bars_auto = st.get('bars_auto') or (False, False)
+        want_bars = 'hp' in need or 'qi' in need
+        reval_bars = bool(not want_bars and st.get('bars') and any(bars_auto) and st.get('idle'))
+        if (want_bars or reval_bars) and not st.get('bar_ov_overlap'):
             locked = self.bar_acq.observe(active)
             last_prop = self.bar_acq.proposals[-1] if self.bar_acq.proposals else None
             if locked is not None:
                 bars_active = [tuple(locked[0]), tuple(locked[1])]
                 hb = [locked[0][0] + ox, locked[0][1] + oy, locked[0][2], locked[0][3]]
                 qb = [locked[1][0] + ox, locked[1][1] + oy, locked[1][2], locked[1][3]]
-                self._put('bars', {'hp': hb, 'qi': qb, 'hp_img': frame[hb[1]:hb[1] + hb[3], hb[0]:hb[0] + hb[2]].copy(), 'qi_img': frame[qb[1]:qb[1] + qb[3], qb[0]:qb[0] + qb[2]].copy(), 'res': res, 'mon': mon_t})
+                payload = {'hp': hb, 'qi': qb, 'hp_img': frame[hb[1]:hb[1] + hb[3], hb[0]:hb[0] + hb[2]].copy(), 'qi_img': frame[qb[1]:qb[1] + qb[3], qb[0]:qb[0] + qb[2]].copy(), 'res': res, 'mon': mon_t}
+                if want_bars:
+                    self._put('bars', payload)
+                else:
+                    cur_hb, cur_qb = st['bars']
+                    tol = max(4, round(0.01 * s))
+                    shifted = (bars_auto[0] and max((abs(a - b) for a, b in zip(hb, cur_hb))) > tol) or (bars_auto[1] and max((abs(a - b) for a, b in zip(qb, cur_qb))) > tol)
+                    if shifted:
+                        payload['reval'] = True
+                        self._put('bars', payload)
+                        self.bar_acq.reset()
             elif last_prop is not None:
                 bars_active = last_prop
         if bars_active is None and st.get('bars'):
@@ -1594,7 +1675,11 @@ class HudWorker(threading.Thread):
                 st = self.get_state()
                 if self.stop_ev.is_set():
                     break
-                if not st or not st['need'] or st.get('paused'):
+                if not st or st.get('paused'):
+                    self.wake_ev.wait()
+                    continue
+                periodic = bool(not st['need'] and st.get('bars') and any(st.get('bars_auto') or ()) and st.get('idle') and not st.get('bar_ov_overlap'))
+                if not st['need'] and not periodic:
                     self.wake_ev.wait()
                     continue
                 mon = st.get('mon')
@@ -1610,7 +1695,8 @@ class HudWorker(threading.Thread):
                     self.process_frame(frame, st)
                 except Exception:
                     log_error('hud_worker')
-                self.wake_ev.wait(0.30)
+                busy = st['need'] or any((p is not None for p in self.bar_acq.proposals))
+                self.wake_ev.wait(0.30 if busy else 2.0)
         except Exception:
             log_error('hud worker')
         finally:
@@ -1714,6 +1800,9 @@ class App:
     pause_revalidate = False
     resume_at = None
     pct_stale = None
+    icon_gen = 0
+    last_fg_hwnd = None
+    dmg_short_reads = 0
     hud_worker = None
     hud_q = None
     hud_state = None
@@ -1806,6 +1895,9 @@ class App:
         self.pause_revalidate = False
         self.resume_at = None
         self.pct_stale = set()
+        self.icon_gen = 0
+        self.last_fg_hwnd = None
+        self.dmg_short_reads = 0
         if self.can_switch_client():
             try:
                 fg_h, wins = _enum_win32_windows()
@@ -2438,9 +2530,12 @@ class App:
         was_pending = bool(self.profile_pending)
         if was_pending:
             self.profile_pending = False
+        hwnd_changed = self.last_game_hwnd is not None and rect.get('hwnd') is not None and rect['hwnd'] != self.last_game_hwnd
         self.mon = {'left': int(rect['left']), 'top': int(rect['top']), 'width': int(rect['width']), 'height': int(rect['height'])}
         if rect.get('hwnd') is not None:
             self.last_game_hwnd = rect['hwnd']
+        if not same or size_changed or was_pending or hwnd_changed:
+            self.clear_name_state()
         m = self.mon
         if not same:
             ov = getattr(self, 'ov', None)
@@ -2508,7 +2603,21 @@ class App:
             self.hist.clear()
         if isinstance(getattr(self, 'name_buf', None), list):
             self.name_buf.clear()
+        if isinstance(getattr(self, 'same', None), dict):
+            self.same.pop('team', None)
+        self.clear_name_state()
         self.discard_stale_hud_work()
+
+    def clear_name_state(self):
+        self.icon_gen += 1
+        self.name_t = -99.0
+        self.name_onset = None
+        self.name_text = ''
+        self.name_miss_since = None
+        if isinstance(getattr(self, 'name_buf', None), list):
+            self.name_buf.clear()
+        if isinstance(getattr(self, 'same', None), dict):
+            self.same.pop('icon', None)
 
     def _hud_payload_matches(self, data):
         if not self.mon:
@@ -2587,10 +2696,14 @@ class App:
             t = {'exe': str(target.get('exe') or '').lower(), 'cls': str(target.get('cls') or ''), 'title': str(target.get('title') or '')}
             if not any(t.values()):
                 t = None
+            elif target.get('hwnd') is not None:
+                t['hwnd'] = int(target['hwnd'])
         else:
             t = None
         self.cfg['capture_target'] = t
-        self.last_game_hwnd = None
+        self.last_game_hwnd = t.get('hwnd') if t else None
+        self.discard_stale_hud_work()
+        self.clear_name_state()
         self.touch()
         if t is None:
             self.set_status('Window target cleared (auto game).')
@@ -2629,7 +2742,7 @@ class App:
             if not sel:
                 return
             r = cands[sel[0]]
-            self.set_capture_target({'exe': r['exe'], 'cls': r['cls'], 'title': r['title']})
+            self.set_capture_target({'exe': r['exe'], 'cls': r['cls'], 'title': r['title'], 'hwnd': r['hwnd']})
             self.poll_game_client()
             win.destroy()
 
@@ -2684,9 +2797,12 @@ class App:
             self.cfg[k] = None
             if isinstance(prof, dict):
                 prof.pop(k, None)
+            if k == 'icon':
+                self.clear_name_state()
         self.hud_team_ocr = None
         self.hud_dmg_ocr = None
         self.hud_team_count = None
+        self.dmg_short_reads = 0
         if self.hud_reval is not None:
             self.hud_reval.clear()
         self.team_slots = []
@@ -2726,8 +2842,10 @@ class App:
             self.last_team_job = 0.0
         if 'dmg_area' in target_keys:
             self.hud_dmg_ocr = None
+            self.dmg_short_reads = 0
         if 'icon' in target_keys:
             self.icon_scale = None
+            self.clear_name_state()
         self.touch()
         if getattr(self, 'sct', None) is not None and not self.all_enabled_manual():
             self.poll_game_client()
@@ -2763,6 +2881,7 @@ class App:
                 self.hud_reval.discard(k)
             if k == 'icon':
                 self.icon_scale = None
+                self.clear_name_state()
                 self.ensure_icon_templates(min(int(bk['w']), int(bk['h'])))
                 self.update_icon_preview()
             elif k == 'team_area':
@@ -2839,22 +2958,31 @@ class App:
                     dr = (dt.cx - dt.w // 2, dt.cy - dt.h // 2, dt.w, dt.h)
                     if _rects_overlap(dr, b):
                         bar_ov = True
+        prev_st = self.hud_state or {}
+        bars_auto = (isinstance(hp, dict) and hp.get('source') == 'auto', isinstance(qi, dict) and qi.get('source') == 'auto')
+        idle = self.tstate == 'idle'
         self.hud_state = {
             'need': need,
             'mon': None if paused else (dict(self.mon) if self.mon else None),
             'paused': paused,
             'bars': bars,
+            'bars_auto': bars_auto,
+            'idle': idle,
             'template_red': self.template_red,
             'ocr_ready': bool(self.ocr is not None and self.ocr.ready),
-            'team_count': self.hud_team_count or (len(self.team_slots) or None),
+            'team_count': len(self.team_slots) or self.hud_team_count or None,
             'excl': self.overlay_rects(),
             'bar_ov_overlap': bar_ov,
         }
-        if need and not paused and self.hud_worker is not None:
+        periodic = bool(bars and any(bars_auto) and idle)
+        was_periodic = bool(prev_st.get('bars') and any(prev_st.get('bars_auto') or ()) and prev_st.get('idle') and not prev_st.get('paused'))
+        if (need or (periodic and not was_periodic)) and not paused and self.hud_worker is not None:
             self.hud_worker.wake()
 
     def apply_auto_bars(self, data):
         if not self.cfg.get('auto_hud', True) or self.capture_paused():
+            return False
+        if data.get('reval') and self.tstate != 'idle':
             return False
         if not self._hud_payload_matches(data):
             return False
@@ -2878,6 +3006,14 @@ class App:
             self.cfg[k] = r
             if self.hud_reval is not None:
                 self.hud_reval.discard(k)
+            if isinstance(getattr(self, 'hist', None), dict):
+                self.hist.pop(k, None)
+        if data.get('reval'):
+            icon = self.cfg.get('icon')
+            if isinstance(icon, dict) and icon.get('source') == 'auto':
+                if self.hud_reval is None:
+                    self.hud_reval = set()
+                self.hud_reval.add('icon')
         self.ensure_icon_templates(round(0.055 * hb[2]))
         self.save_auto_profile()
         self.touch()
@@ -2928,11 +3064,29 @@ class App:
             self.hud_team_ocr = None
             self.team_slots = []
             self.last_team_job = 0.0
+            if self.hud_reval is not None:
+                self.hud_reval.discard('team_area')
             self.save_auto_profile()
             self.touch()
             self.hud_update_state()
+            self._reval_dmg_if_needed(rows)
         else:
             self.hud_team_ocr = {'ts': ts, 'box': list(box), 'rows': rows, 'keys': keys}
+
+    def _reval_dmg_if_needed(self, expected):
+        if not expected or not self.cfg.get('auto_hud', True):
+            return
+        cur = self.cfg.get('dmg_area')
+        if not (isinstance(cur, dict) and cur.get('source') == 'auto'):
+            return
+        locked_rows = cur.get('rows')
+        if locked_rows is not None and locked_rows != expected:
+            if self.hud_reval is None:
+                self.hud_reval = set()
+            if 'dmg_area' not in self.hud_reval:
+                self.hud_reval.add('dmg_area')
+                self.hud_dmg_ocr = None
+                self.hud_update_state()
 
     def on_hud_dmg(self, lines, ts, meta):
         if not self.cfg.get('auto_hud', True) or not isinstance(meta, dict) or self.capture_paused():
@@ -2951,15 +3105,19 @@ class App:
         bx, by, bw, bh = prop['box']
         box = [int(bx + ox), int(by + oy), int(bw), int(bh)]
         tol = max(4, 0.01 * float(meta.get('scale', 1080)))
+        rows = int(prop['rows'])
         prev = self.hud_dmg_ocr
-        if prev is not None and max((abs(a - b) for a, b in zip(prev['box'], box))) <= tol:
-            self.cfg['dmg_area'] = {'x': box[0], 'y': box[1], 'w': box[2], 'h': box[3], 'source': 'auto'}
+        if prev is not None and prev.get('rows', rows) == rows and max((abs(a - b) for a, b in zip(prev['box'], box))) <= tol:
+            self.cfg['dmg_area'] = {'x': box[0], 'y': box[1], 'w': box[2], 'h': box[3], 'source': 'auto', 'rows': rows}
             self.hud_dmg_ocr = None
+            self.dmg_short_reads = 0
+            if self.hud_reval is not None:
+                self.hud_reval.discard('dmg_area')
             self.save_auto_profile()
             self.touch()
             self.hud_update_state()
         else:
-            self.hud_dmg_ocr = {'ts': ts, 'box': box, 'geometry_only': bool(prop.get('geometry_only'))}
+            self.hud_dmg_ocr = {'ts': ts, 'box': box, 'rows': rows, 'geometry_only': bool(prop.get('geometry_only'))}
 
     def hud_drain(self, now):
         q = self.hud_q
@@ -2977,6 +3135,11 @@ class App:
         dmg_due = bool(reading and self.rec is not None and self.cfg.get('dmg_area') and now - self.last_dmg_job >= OCR_DMG_EVERY)
         w = self.ocr
         ocr_free = bool(w is not None and w.ready and w.jobs.qsize() < 2 and not dmg_due)
+        reval = self.hud_reval or set()
+
+        def open_slot(key):
+            cur = self.cfg.get(key)
+            return cur is None or (isinstance(cur, dict) and cur.get('source') != 'manual' and key in reval)
         while True:
             try:
                 kind, data = q.get_nowait()
@@ -2987,7 +3150,7 @@ class App:
             elif kind == 'icon':
                 self.apply_auto_icon(data)
             elif kind == 'team_prop':
-                if not self.cfg.get('auto_hud', True) or self.cfg.get('team_area') is not None:
+                if not self.cfg.get('auto_hud', True) or not open_slot('team_area'):
                     continue
                 if not self._hud_payload_matches(data):
                     continue
@@ -3003,11 +3166,14 @@ class App:
                     bx, by, bw, bh = data['box']
                     self.cfg['team_area'] = {'x': int(bx), 'y': int(by), 'w': int(bw), 'h': int(bh), 'source': 'auto'}
                     self.hud_team_count = int(data['rows'])
+                    if self.hud_reval is not None:
+                        self.hud_reval.discard('team_area')
                     self.save_auto_profile()
                     self.touch()
                     self.hud_update_state()
+                    self._reval_dmg_if_needed(self.hud_team_count)
             elif kind == 'dmg_patch':
-                if not self.cfg.get('auto_hud', True) or self.cfg.get('dmg_area') is not None:
+                if not self.cfg.get('auto_hud', True) or not open_slot('dmg_area'):
                     continue
                 if not self._hud_payload_matches(data):
                     continue
@@ -3097,7 +3263,9 @@ class App:
         if text is None:
             return 'break'
         other = 'save_hotkey' if self.hk_target == 'reset_hotkey' else 'reset_hotkey'
-        if text == self.cfg.get(other, ''):
+        m1, v1 = hk_parse(text)
+        m2, v2 = hk_parse(self.cfg.get(other, ''))
+        if v2 is not None and (set(m1), v1) == (set(m2), v2):
             self.status.set('That key is already used by the other hotkey.')
             self.hk_end()
             return 'break'
@@ -3115,19 +3283,21 @@ class App:
     def hk_poll(self):
         try:
             if not self.hk_listening:
-                mods, vk = hk_parse(self.cfg.get('reset_hotkey', DEFAULT['reset_hotkey']))
-                if vk is None:
-                    mods, vk = hk_parse(DEFAULT['reset_hotkey'])
-                down = key_down(vk) and all((key_down(HK_MODS[m]) for m in mods))
-                if down and (not self.hk_down):
-                    self.reset_timer()
-                self.hk_down = bool(down)
+                active_mods = {m for m, mvk in HK_MODS.items() if key_down(mvk)}
+                rmods, rvk = hk_parse(self.cfg.get('reset_hotkey', DEFAULT['reset_hotkey']))
+                if rvk is None:
+                    rmods, rvk = hk_parse(DEFAULT['reset_hotkey'])
                 smods, svk = hk_parse(self.cfg.get('save_hotkey', ''))
-                if svk is not None:
-                    sdown = key_down(svk) and all((key_down(HK_MODS[m]) for m in smods))
-                    if sdown and (not self.sk_down):
-                        self.save_fight()
-                    self.sk_down = bool(sdown)
+                r_key = bool(rvk is not None and key_down(rvk))
+                s_key = bool(svk is not None and key_down(svk))
+                r_fire = r_key and (not self.hk_down) and active_mods == set(rmods)
+                s_fire = s_key and (not self.sk_down) and active_mods == set(smods)
+                self.hk_down = r_key
+                self.sk_down = s_key
+                if s_fire and (not (r_fire and len(rmods) > len(smods))):
+                    self.save_fight()
+                if r_fire and (rvk != svk or not s_fire):
+                    self.reset_timer()
         except Exception:
             log_error('hotkey')
         try:
@@ -3145,9 +3315,13 @@ class App:
         self.pause_revalidate = False
         self.resume_at = None
         self.pct_stale = set()
-        if require_absent:
+        self.clear_name_state()
+        if require_absent and self.cfg.get('icon'):
             self.icon_gone_since = None
             self.need_absent = True
+        elif require_absent:
+            self.icon_gone_since = None
+            self.need_absent = False
 
     def on_timer_toggle(self):
         self.setv('timer_on', bool(self.timer_on.get()))
@@ -3238,7 +3412,7 @@ class App:
                 self.icon_var.set('Looking for boss icon')
 
     def name_ok(self, now):
-        if now - self.name_t > NAME_HOLD:
+        if now < self.name_t or now - self.name_t > NAME_HOLD:
             return False
         if self.cfg.get('hp') and self.bar_state == 'gone':
             return False
@@ -3256,14 +3430,17 @@ class App:
             if kind == 'team':
                 self.on_team(lines, ts)
             elif kind == 'icon':
+                now = time.perf_counter()
+                if self.capture_paused() or (fid is not None and fid != self.icon_gen) or now - ts > NAME_HOLD:
+                    continue
                 for ln in lines:
                     txt = ''.join((ch for ch in ln['text'] if ch.isalpha()))
                     if len(txt) >= 3 and ln['conf'] >= 0.6:
                         sm = self.same.get('icon')
-                        if sm is not None:
+                        if sm is not None and abs(sm[1] - ts) < 1e-06:
                             self.same['icon'] = (sm[0], sm[1], True)
-                        fresh = time.perf_counter() - self.name_t > NAME_HOLD
-                        self.name_t = time.perf_counter()
+                        fresh = ts - self.name_t > NAME_HOLD
+                        self.name_t = max(self.name_t, ts)
                         self.name_text = ln['text'].strip()
                         if fresh:
                             try:
@@ -3288,6 +3465,8 @@ class App:
         if not self.ocr_enabled:
             return
         self.ocr_drain()
+        if self.capture_paused() or self.pause_revalidate:
+            return
         r = self.cfg.get('icon')
         if not (self.cfg.get('timer_on') and r) or (self.tstate == 'run' and self.bar_state in ('fill', 'empty')):
             self.name_miss_since = None
@@ -3313,8 +3492,8 @@ class App:
             if last is not None and now - last[1] < SAME_MAX and same_picture(img, last[0]):
                 self.name_last_job = now
                 if last[2]:
-                    self.name_t = time.perf_counter()
-            elif w.submit('icon', img, now):
+                    self.name_t = now
+            elif w.submit('icon', img, now, self.icon_gen):
                 self.name_last_job = now
                 self.same['icon'] = (img, now, False)
 
@@ -3410,7 +3589,7 @@ class App:
                 self.icon_gone_since = None
             elif self.frame_no % 2 == 0:
                 self.scan_icon(now)
-            if st == 'fill' and self.last_pct.get('hp', 0.0) > 1.0:
+            if st == 'fill' and self.last_pct.get('hp', 0.0) > 0.0:
                 self.hp_seen = True
                 self.zero_since = None
             icon_absent = not self.icon_ready() or (now - self.icon_last >= STOP_CONFIRM and (self.resume_at is None or now - self.resume_at >= STOP_CONFIRM))
@@ -3716,13 +3895,14 @@ class App:
         for s in self.team_slots:
             if s['votes']:
                 raws = [x for x in s.get('raws', []) if x]
-                out.append({'id': s['id'], 'keys': name_variants(Counter(s['votes']).most_common(1)[0][0]), 'name': Counter(raws).most_common(1)[0][0] if raws else ''})
+                cons = Counter(s['votes']).most_common(1)[0][0]
+                out.append({'id': s['id'], 'key': cons, 'keys': name_variants(cons), 'name': Counter(raws).most_common(1)[0][0] if raws else ''})
         return out
 
     def place_keys(self, rec):
         roster, keys = (rec['roster'], list(rec['dmg']))
         sc = [[name_score(rec['dmg_full'].get(k, k), k in rec['dmg_trunc'], s['keys']) for s in roster] for k in keys]
-        ex = [[k not in rec['dmg_trunc'] and rec['dmg_full'].get(k, k) in s['keys'] for s in roster] for k in keys]
+        ex = [[k not in rec['dmg_trunc'] and rec['dmg_full'].get(k, k) == s.get('key', max(s['keys'], key=len)) for s in roster] for k in keys]
         pairs, _ = match_unique(sc, ex, 0.75)
         return {keys[i]: roster[j]['id'] for i, j in pairs.items()}
 
@@ -3766,6 +3946,7 @@ class App:
         self.team_slots = [s for s in self.team_slots if self.team_reads - s['seen'] <= 3]
         self.team_slots.sort(key=lambda s: s['y'])
         self.dps_info = f'Names read: {len(self.team_slots)}'
+        self._reval_dmg_if_needed(len(self.team_slots))
 
     def accept_damage(self, rec, key, val, ts, is_final=False):
         dmg, dmg_t, dmg_rej = (rec['dmg'], rec['dmg_t'], rec['dmg_rej'])
@@ -3808,11 +3989,35 @@ class App:
             if rec is not self.rec or self.tstate != 'run':
                 return
             is_final = False
-        if rec is self.rec:
+        if rec is self.rec and not is_final:
             rec['roster'] = self.team_roster()
         rows = parse_damage_rows(lines)
+        cur_dmg = self.cfg.get('dmg_area')
+        expected = len(self.team_slots) or self.hud_team_count or 0
+        if rec is self.rec and isinstance(cur_dmg, dict) and cur_dmg.get('source') == 'auto' and expected >= 2:
+            if 0 < len(rows) < expected:
+                self.dmg_short_reads += 1
+                if self.dmg_short_reads >= 3:
+                    if self.hud_reval is None:
+                        self.hud_reval = set()
+                    if 'dmg_area' not in self.hud_reval:
+                        self.hud_reval.add('dmg_area')
+                        self.hud_dmg_ocr = None
+                        self.hud_update_state()
+            elif len(rows) >= expected:
+                self.dmg_short_reads = 0
         keys, trunc, full = (list(rec['dmg']), rec['dmg_trunc'], rec['dmg_full'])
-        sc = [[id_score(r['key'], r['trunc'], full.get(k, k), k in trunc) for k in keys] for r in rows]
+        roster_keys = {s.get('key', max(s['keys'], key=len)) for s in rec['roster'] if s.get('keys') or s.get('key')}
+        sc = []
+        for r in rows:
+            row_sc = []
+            for k in keys:
+                fk = full.get(k, k)
+                if not r['trunc'] and k not in trunc and r['key'] != fk and r['key'] in roster_keys and fk in roster_keys:
+                    row_sc.append(0.0)
+                else:
+                    row_sc.append(id_score(r['key'], r['trunc'], fk, k in trunc))
+            sc.append(row_sc)
         ex = [[r['key'] == full.get(k, k) and r['trunc'] == (k in trunc) for k in keys] for r in rows]
         assign, unsure = match_unique(sc, ex, ID_THR)
         new_keys = [r['key'] for i, r in enumerate(rows) if i not in assign and max(sc[i], default=0.0) < ID_THR]
@@ -3820,28 +4025,52 @@ class App:
         for i, r in enumerate(rows):
             if i in assign:
                 k = keys[assign[i]]
-                if not r['trunc'] and k in trunc:
-                    full[k] = r['key']
-                    trunc.discard(k)
+                is_new = False
             elif i in unsure or max(sc[i], default=0.0) >= ID_THR or new_keys.count(r['key']) > 1:
                 unsure.add(i)
                 continue
             else:
+                if is_final:
+                    if rec['roster']:
+                        if not any((name_score(r['key'], r['trunc'], s['keys']) >= 0.75 for s in rec['roster'])):
+                            continue
+                    else:
+                        cand = rec.setdefault('final_new', {})
+                        prev = cand.get(r['key'])
+                        if prev is None or ts <= prev[1]:
+                            if prev is None:
+                                cand[r['key']] = (r['value'], ts)
+                            continue
+                        pv, pt = prev
+                        cap = pv + max(pv * 0.6, 80000) * min(max(ts - pt, 1.0), 2.0)
+                        if not pv <= r['value'] <= cap:
+                            cand[r['key']] = (r['value'], ts)
+                            continue
+                        cand.pop(r['key'], None)
                 rk = r['key']
                 if rk in rec['dmg']:
                     n = 2
                     while f'{rk}#{n}' in rec['dmg']:
                         n += 1
                     k = f'{rk}#{n}'
-                    full[k] = rk
                 else:
                     k = rk
+                is_new = True
+            if not self.accept_damage(rec, k, r['value'], ts, is_final):
+                continue
+            got.add(k)
+            if is_new:
+                if k != r['key']:
+                    full[k] = r['key']
                 if r['trunc']:
                     trunc.add(k)
-            if not r['trunc'] or k not in rec['dmg_raw']:
                 rec['dmg_raw'][k] = r['raw']
-            if self.accept_damage(rec, k, r['value'], ts, is_final):
-                got.add(k)
+            elif not r['trunc'] and k in trunc:
+                full[k] = r['key']
+                trunc.discard(k)
+                rec['dmg_raw'][k] = r['raw']
+            elif k not in rec['dmg_raw']:
+                rec['dmg_raw'][k] = r['raw']
         rec['unsure'] = [rows[i]['raw'] for i in sorted(unsure)]
         rec['key_slot'] = self.place_keys(rec)
         if is_final:
@@ -4036,10 +4265,13 @@ class App:
                 self.hud_reval.discard(key)
         elif key == 'icon':
             self.icon_scale = None
+            self.clear_name_state()
             self.ensure_icon_templates(min(r['w'], r['h']))
         elif key == 'team_area':
             self.team_slots = []
             self.last_team_job = 0.0
+        elif key == 'dmg_area':
+            self.dmg_short_reads = 0
         self.cfg[key] = r
         self.cfg.setdefault('manual_backup', {})[key] = dict(r)
         if key in ('hp', 'qi') and self.pct_stale:
@@ -4124,10 +4356,12 @@ class App:
     def update_qi(self, has_hp):
         if self.qi_data is None or self.pause_revalidate:
             return
+        if self.qi_cand not in ('fill', 'empty'):
+            return
         if has_hp and (self.bar_state not in ('fill', 'empty') or self.cand not in ('fill', 'empty')):
             return
         img, raw, k = self.qi_data
-        self.push('qi', raw)
+        self.push('qi', 0.0 if self.qi_cand == 'empty' else raw)
         if self.frame_no % 4 == 0:
             self.prev_imgs['qi'] = preview_image(img, k)
             self.prev_qi.configure(image=self.prev_imgs['qi'], width=PREVIEW_W)
@@ -4150,12 +4384,17 @@ class App:
         self.canvas.delete('all')
         if self.poll_tray():
             return True
-        if getattr(self, 'sct', None) is not None and getattr(self, 'ov', None) is not None and now - self.last_client_check >= 1.0:
-            self.last_client_check = now
-            try:
-                self.poll_game_client()
-            except Exception:
-                pass
+        if getattr(self, 'sct', None) is not None and getattr(self, 'ov', None) is not None:
+            fg_now = _foreground_hwnd() if self.cfg.get('auto_hud', True) and not self.all_enabled_manual() else None
+            fg_changed = fg_now is not None and fg_now != self.last_fg_hwnd
+            if fg_changed or now - self.last_client_check >= CLIENT_POLL_EVERY:
+                self.last_client_check = now
+                if fg_now is not None:
+                    self.last_fg_hwnd = fg_now
+                try:
+                    self.poll_game_client()
+                except Exception:
+                    pass
         try:
             self.hud_drain(now)
         except Exception:
@@ -4209,7 +4448,7 @@ class App:
         except Exception:
             log_error('dps')
             self.dps_msg.set('DPS error (see gujaboss_error.log)')
-        if self.hud_reval and self.bar_state == 'fill' and has_hp and (not self.pause_revalidate):
+        if self.hud_reval and self.tstate == 'run' and self.bar_state == 'fill' and has_hp and (not self.pause_revalidate):
             self.hud_reval.discard('hp')
             self.hud_reval.discard('qi')
         if self.hud_worker is not None and self.frame_no % 6 == 0:
