@@ -77,7 +77,7 @@ NAME_BUF = 20.0
 NAME_BACK = 10.0
 HP_ZERO_MAX = 10.0
 KOFI_URL = 'https://ko-fi.com/gujanig'
-VERSION = '1.14'
+VERSION = '1.15'
 OCR_DMG_EVERY = 1.0
 OCR_TEAM_EVERY = 4.0
 OCR_TEAM_IDLE = 10.0
@@ -96,7 +96,26 @@ PANEL = '#161616'
 GOLD = '#d4af37'
 GOLD_DIM = '#7a6522'
 TEXT = '#e8d9a8'
-DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'capture_target': None, 'manual_backup': {}, 'layout_pos': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
+DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'capture_target': None, 'manual_backup': {}, 'layout_pos': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'line_on': False, 'lines': [{'on': True, 'pct': 50.0, 'color': '#ffffff', 'len': 0, 'h': 4, 'w': 2}], 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
+
+LINE_DEFAULT = {'on': True, 'pct': 50.0, 'color': '#ffffff', 'len': 0, 'h': 4, 'w': 2}
+
+def norm_line(d):
+    out = dict(LINE_DEFAULT)
+    if isinstance(d, dict):
+        for k in out:
+            if k in d:
+                out[k] = d[k]
+    try:
+        out['pct'] = round(max(0.0, min(100.0, float(out['pct']))), 1)
+        out['len'] = max(0, min(600, int(float(out['len']))))
+        out['h'] = max(0, min(300, int(float(out['h']))))
+        out['w'] = max(1, min(30, int(float(out['w']))))
+    except (TypeError, ValueError):
+        return dict(LINE_DEFAULT)
+    out['on'] = bool(out['on'])
+    out['color'] = str(out['color'])
+    return out
 
 def load_config():
     cfg = dict(DEFAULT)
@@ -171,6 +190,8 @@ def load_config():
     cfg['stop_at_zero'] = False
     cfg['stop_gone_on'] = True
     cfg['cfg_ver'] = 2
+    lines = cfg.get('lines')
+    cfg['lines'] = [norm_line(x) for x in lines] if isinstance(lines, list) else [dict(LINE_DEFAULT)]
     return cfg
 
 def save_config(cfg):
@@ -1988,6 +2009,9 @@ class App:
         self.tbox = None
         self.tbox_shown = False
         self.tb_last = None
+        self.line_win = None
+        self.line_ui = []
+        self._line_lock = False
         self.client_found = True
         self.client_paused = False
         self.client_pause_reason = ''
@@ -2112,6 +2136,9 @@ class App:
         self.num_row(left, 'Auto-hide after (s)', 'hide_after', 0.5, 120, 0.5)
         self.auto_hide = tk.BooleanVar(value=bool(self.cfg['auto_hide']))
         self.chk(left, 'Auto hide', self.auto_hide, lambda: self.setv('auto_hide', bool(self.auto_hide.get())))
+        self.line_on = tk.BooleanVar(value=bool(self.cfg['line_on']))
+        self.chk(left, 'Show lines', self.line_on, lambda: self.setv('line_on', bool(self.line_on.get())))
+        self.btn(left, 'HP threshold', self.open_line_win)
         self.ocr_on = tk.BooleanVar(value=bool(self.cfg.get('ocr_on', True)))
         self.chk(left, 'Text reader (restart to apply)', self.ocr_on, lambda: self.setv('ocr_on', bool(self.ocr_on.get())))
         tf = tk.LabelFrame(right, text=' Timer ', bg=BG, fg=GOLD, bd=0, highlightthickness=1, highlightbackground=GOLD_DIM, font=('Segoe UI', 9, 'bold'), padx=8, pady=6)
@@ -2431,6 +2458,209 @@ class App:
         sb = tk.Spinbox(row, from_=lo, to=hi, increment=inc, width=6, textvariable=var, format='%.2f', bg=PANEL, fg=GOLD, insertbackground=GOLD, buttonbackground=PANEL, relief='flat', highlightthickness=1, highlightbackground=GOLD_DIM, highlightcolor=GOLD, font=('Segoe UI', 9))
         sb.pack(side='right')
         sb.bind('<Button-1>', lambda e: e.widget.focus_force())
+
+    def line_color_ok(self, c):
+        try:
+            self.root.winfo_rgb(c)
+            return c
+        except Exception:
+            return LINE_DEFAULT['color']
+
+    def set_line(self, i, key, val):
+        self.cfg['lines'][i][key] = val
+        self.touch()
+
+    def pick_line_color(self, i, btn):
+        try:
+            rgb, hx = colorchooser.askcolor(color=self.line_color_ok(self.cfg['lines'][i]['color']), parent=self.line_win or self.root, title='Choose line colour')
+        except Exception:
+            return
+        if not hx:
+            return
+        self.set_line(i, 'color', hx)
+        self.paint_swatch(btn, hx)
+
+    def set_line_pct(self, i, value, src):
+        if self._line_lock or i >= len(self.line_ui) or 'pct_var' not in self.line_ui[i]:
+            return
+        ui = self.line_ui[i]
+        try:
+            v = max(0.0, min(100.0, float(value)))
+        except ValueError:
+            if src == 'entry':
+                ui['pct_var'].set(f"{self.cfg['lines'][i]['pct']:.1f}")
+            return
+        v = round(v, 1)
+        self._line_lock = True
+        try:
+            self.set_line(i, 'pct', v)
+            if src != 'scale':
+                ui['scale'].set(v)
+            if src != 'entry' or float(ui['pct_var'].get() or 0) != v:
+                ui['pct_var'].set(f'{v:.1f}')
+        finally:
+            self._line_lock = False
+
+    def add_line(self):
+        self.cfg['lines'].append(dict(LINE_DEFAULT))
+        self.touch()
+        if self.line_win is not None:
+            self.build_line_box(len(self.cfg['lines']) - 1)
+            self.fit_line_win(True)
+
+    def remove_line(self, i):
+        if not 0 <= i < len(self.cfg['lines']):
+            return
+        del self.cfg['lines'][i]
+        self.touch()
+        if self.line_win is not None:
+            self.rebuild_line_boxes()
+
+    def rebuild_line_boxes(self):
+        pos = self.line_canvas.yview()[0]
+        for ch in self.line_inner.winfo_children():
+            ch.destroy()
+        self.line_ui = []
+        for j in range(len(self.cfg['lines'])):
+            self.build_line_box(j)
+        self.fit_line_win()
+        self.line_canvas.yview_moveto(pos)
+
+    def build_line_box(self, i):
+        cfgl = self.cfg['lines'][i]
+        box = tk.LabelFrame(self.line_inner, text=f' Line {i + 1} ', bg=BG, fg=GOLD, bd=0, highlightthickness=1, highlightbackground=GOLD_DIM, font=('Segoe UI', 9, 'bold'), padx=8, pady=6)
+        box.pack(fill='x', pady=(0, 8), padx=(0, 4))
+        ui = {'box': box}
+        self.line_ui.append(ui)
+        on = tk.BooleanVar(value=bool(cfgl['on']))
+        ui['on'] = on
+        head = tk.Frame(box, bg=BG)
+        head.pack(fill='x')
+        self.chk(head, 'Show this line', on, lambda i=i, v=on: self.set_line(i, 'on', bool(v.get()))).pack_configure(side='left', fill='none')
+        tk.Button(head, text='\u2715 Delete line', command=lambda i=i: self.remove_line(i), bg=PANEL, fg=GOLD, activebackground=GOLD, activeforeground=BG, bd=0, relief='flat', highlightthickness=1, highlightbackground=GOLD_DIM, highlightcolor=GOLD, cursor='hand2', font=('Segoe UI', 8, 'bold'), padx=6, pady=1).pack(side='right')
+        tk.Label(box, text='HP %', bg=BG, fg=TEXT, font=('Segoe UI', 9)).pack(anchor='w', pady=(4, 0))
+        row = tk.Frame(box, bg=BG)
+        row.pack(fill='x')
+        ui['scale'] = tk.Scale(row, from_=0, to=100, resolution=0.1, orient='horizontal', length=200, showvalue=False, bg=BG, fg=TEXT, troughcolor=PANEL, activebackground=GOLD, highlightthickness=0, bd=0, sliderrelief='flat', command=lambda v, i=i: self.set_line_pct(i, v, 'scale'))
+        ui['scale'].set(float(cfgl['pct']))
+        ui['scale'].pack(side='left')
+        ui['pct_var'] = tk.StringVar(value=f"{float(cfgl['pct']):.1f}")
+        ent = tk.Entry(row, textvariable=ui['pct_var'], width=6, bg=PANEL, fg=GOLD, insertbackground=GOLD, relief='flat', highlightthickness=1, highlightbackground=GOLD_DIM, highlightcolor=GOLD, font=('Segoe UI', 9))
+        ent.pack(side='left', padx=(8, 2))
+        tk.Label(row, text='%', bg=BG, fg=TEXT, font=('Segoe UI', 9)).pack(side='left')
+        ent.bind('<Return>', lambda e, i=i: self.set_line_pct(i, self.line_ui[i]['pct_var'].get(), 'entry'))
+        ent.bind('<FocusOut>', lambda e, i=i: self.set_line_pct(i, self.line_ui[i]['pct_var'].get(), 'entry'))
+        crow = tk.Frame(box, bg=BG)
+        crow.pack(fill='x', pady=(6, 0))
+        tk.Label(crow, text='Colour', bg=BG, fg=TEXT, font=('Segoe UI', 9), width=16, anchor='w').pack(side='left')
+        sw = tk.Button(crow, text='Pick', bd=0, relief='flat', cursor='hand2', font=('Segoe UI', 8, 'bold'), padx=10, pady=1, highlightthickness=1, highlightbackground=GOLD_DIM)
+        self.paint_swatch(sw, self.line_color_ok(cfgl['color']))
+        sw.configure(command=lambda i=i, b=sw: self.pick_line_color(i, b))
+        sw.pack(side='left')
+
+        def int_row(label, key, lo, hi):
+            r = tk.Frame(box, bg=BG)
+            r.pack(fill='x', pady=(4, 0))
+            tk.Label(r, text=label, bg=BG, fg=TEXT, font=('Segoe UI', 9), width=16, anchor='w').pack(side='left')
+            var = tk.StringVar(value=str(int(cfgl[key])))
+
+            def changed(*_):
+                try:
+                    v = max(lo, min(hi, int(float(var.get()))))
+                except ValueError:
+                    var.set(str(int(self.cfg['lines'][i][key])))
+                    return
+                var.set(str(v))
+                self.set_line(i, key, v)
+            sp = tk.Spinbox(r, from_=lo, to=hi, width=5, textvariable=var, command=changed, bg=PANEL, fg=GOLD, buttonbackground=PANEL, insertbackground=GOLD, relief='flat', highlightthickness=1, highlightbackground=GOLD_DIM, highlightcolor=GOLD, font=('Segoe UI', 9))
+            sp.pack(side='left')
+            sp.bind('<Return>', changed)
+            sp.bind('<FocusOut>', changed)
+        int_row('Length', 'len', 0, 600)
+        int_row('Height', 'h', 0, 300)
+        int_row('Width', 'w', 1, 30)
+
+    def fit_line_win(self, to_end=False):
+        self.line_inner.update_idletasks()
+        h = self.line_inner.winfo_reqheight()
+        self.line_canvas.configure(scrollregion=(0, 0, self.line_inner.winfo_reqwidth(), h), height=min(h, 380), width=self.line_inner.winfo_reqwidth())
+        if to_end:
+            self.line_canvas.yview_moveto(1.0)
+
+    def open_line_win(self):
+        if self.line_win is not None:
+            try:
+                self.line_win.deiconify()
+                self.line_win.lift()
+                return
+            except Exception:
+                self.line_win = None
+        win = tk.Toplevel(self.root)
+        self.line_win = win
+        win.title('HP threshold lines')
+        try:
+            win.iconbitmap(ICON)
+        except Exception:
+            pass
+        win.configure(bg=GOLD)
+        win.attributes('-topmost', True)
+        win.resizable(False, False)
+        win.geometry(f'+{self.root.winfo_x() + 40}+{self.root.winfo_y() + 60}')
+
+        def close():
+            self.line_win = None
+            self.line_ui = []
+            win.destroy()
+        win.protocol('WM_DELETE_WINDOW', close)
+        outer = tk.Frame(win, bg=BG, padx=12, pady=10)
+        outer.pack(padx=1, pady=1)
+        top = tk.Frame(outer, bg=BG)
+        top.pack(fill='x', pady=(0, 8))
+        self.chk(top, 'Show HP lines', self.line_on, lambda: self.setv('line_on', bool(self.line_on.get()))).pack_configure(side='left', fill='none')
+        add = tk.Button(top, text='+', command=self.add_line, bg=PANEL, fg=GOLD, activebackground=GOLD, activeforeground=BG, bd=0, relief='flat', highlightthickness=1, highlightbackground=GOLD_DIM, highlightcolor=GOLD, cursor='hand2', font=('Segoe UI', 11, 'bold'), width=3)
+        add.pack(side='right')
+        tk.Label(top, text='Add line', bg=BG, fg=TEXT, font=('Segoe UI', 9)).pack(side='right', padx=(0, 6))
+        body = tk.Frame(outer, bg=BG)
+        body.pack()
+        self.line_canvas = tk.Canvas(body, bg=BG, highlightthickness=0)
+        sb = tk.Scrollbar(body, orient='vertical', command=self.line_canvas.yview)
+        self.line_canvas.configure(yscrollcommand=sb.set)
+        self.line_canvas.pack(side='left')
+        sb.pack(side='left', fill='y')
+        self.line_inner = tk.Frame(self.line_canvas, bg=BG)
+        self.line_canvas.create_window((0, 0), window=self.line_inner, anchor='nw')
+
+        def wheel(e):
+            self.line_canvas.yview_scroll(int(-e.delta / 120), 'units')
+        win.bind('<MouseWheel>', wheel)
+        self.line_ui = []
+        for i in range(len(self.cfg['lines'])):
+            self.build_line_box(i)
+
+        tk.Label(outer, text='freakyboy x puppy boy', bg=BG, fg=GOLD_DIM, font=('Segoe UI', 8), justify='left').pack(anchor='w', pady=(8, 0))
+        self.fit_line_win()
+    def draw_line(self):
+        if not (self.cfg.get('line_on') and self.show.get() and (not self.hidden)):
+            return
+        r = self.cfg.get('hp')
+        if not r or 'start0' not in r or not region_fits(r, self.mon):
+            return
+        band = r.get('band')
+        if band and 0 <= band[0] < band[1] <= r['h']:
+            top, bh = (r['y'] + band[0], band[1] - band[0])
+        else:
+            top, bh = (r['y'], r['h'])
+        cy = top + bh / 2
+        span = max(r['w'] - r['start0'], 1)
+        for ln in self.cfg.get('lines', []):
+            if not ln.get('on', True):
+                continue
+            length = int(ln.get('len', 0)) or bh
+            half = length / 2 + int(ln.get('h', 0))
+            x = r['x'] + r['start0'] + float(ln.get('pct', 50.0)) / 100.0 * span
+            w = max(1, int(ln.get('w', 2)))
+            x0 = int(round(x - w / 2.0))
+            self.canvas.create_rectangle(x0, int(round(cy - half)), x0 + w, int(round(cy + half)), fill=self.line_color_ok(ln.get('color')), outline='')
 
     def setv(self, key, val):
         self.cfg[key] = val
@@ -4719,6 +4949,10 @@ class App:
         else:
             self.dtext['timer'].update(None, '#ffffff', 0, 0, 0)
         try:
+            self.draw_line()
+        except Exception:
+            log_error('hp line')
+        try:
             self.dps_tick(now)
             self.draw_dps(now)
         except Exception:
@@ -4748,4 +4982,4 @@ class App:
     def run(self):
         self.root.mainloop()
 if __name__ == '__main__':
-    App().run()
+    App().run()
