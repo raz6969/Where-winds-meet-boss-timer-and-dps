@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-python -m pip install -r requirements.txt
+python -m pip install pyinstaller mss numpy pillow pystray opencv-python rapidocr-onnxruntime
 if errorlevel 1 (
   echo.
   echo Install failed. Check your Python version with: python --version

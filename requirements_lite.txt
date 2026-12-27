@@ -1,5 +1,6 @@
 mss
 numpy
 pillow
+opencv-python
 pystray
 pyinstaller

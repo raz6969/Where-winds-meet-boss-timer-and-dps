@@ -7,6 +7,7 @@ import queue
 import re
 import sys
 import tempfile
+import subprocess
 import threading
 import time
 import tkinter as tk
@@ -28,6 +29,10 @@ except Exception:
     pystray = None
 try:
     import cv2
+    try:
+        cv2.setNumThreads(1)
+    except Exception:
+        pass
 except Exception:
     cv2 = None
 try:
@@ -69,6 +74,31 @@ INTERVAL_MS = 50
 PREVIEW_W = 200
 CONFIRM_TICKS = 4
 STOP_CONFIRM = 2.0
+SHIELD_ICON_WINDOW = 0.6
+SHIELD_STOP_AFTER = 3.0
+FILL_LOST_STOP = 20.0
+HP_START_LAG = 0.1
+TGT_LAG = 1.5
+GONE_BACK = 0.3
+EDGE_LAG = 0.1
+EDGE_STATIC = 1.0
+EDGE_SUSTAIN = 3
+EDGE_BEHIND = 1.0
+EDGE_AHEAD = 4.0
+EDGE_EXPIRE = 12.0
+TGT_HITS = 6
+TGT_THR = 0.42
+TGT_REFINE_WINDOW = 8.0
+TGT_REFINE_MAX = 2.0
+PANEL_LAG = 0.89
+PANEL_HOLD = 0.6
+PANEL_WINDOW = 8.0
+HP_DIP_PANEL = 0.4
+HP_DIP_BEGIN = 0.9
+HP_DIP_RECOVER = 0.6
+HP_DIP_DONE = 2.0
+HP_GONE_RESET = 6.0
+HP_DIP_WINDOW = 12.0
 NAME_HOLD = 3.0
 NAME_EVERY = 1.5
 NAME_WAIT = 2.0
@@ -77,11 +107,12 @@ NAME_BUF = 20.0
 NAME_BACK = 10.0
 HP_ZERO_MAX = 10.0
 KOFI_URL = 'https://ko-fi.com/gujanig'
-VERSION = '1.15'
+VERSION = '2.1'
 OCR_DMG_EVERY = 1.0
 OCR_TEAM_EVERY = 4.0
 OCR_TEAM_IDLE = 10.0
 DONE_READ = 4.0
+DONE_DELAY = 1.5
 FINALIZE_GRACE = 1.5
 QUIT_WAIT = 0.5
 CLIENT_POLL_EVERY = 0.25
@@ -89,14 +120,17 @@ DMG_STALE = 2.5
 AMBIG_MARGIN = 0.08
 ID_THR = 0.8
 STALE_FG = '#8a8a8a'
+BAR_FILL = '#5e93bb'
+BAR_STALE = '#4a5a68'
+BAR_TRACK = '#1c2024'
 STATUS_HOLD = 4.0
 BOX_KEY = '#010101'
-BG = '#0a0a0a'
-PANEL = '#161616'
-GOLD = '#d4af37'
-GOLD_DIM = '#7a6522'
-TEXT = '#e8d9a8'
-DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 14, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': False, 'pre_count': 1.7, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#0a0a0a', 'team_bg_on': True, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 5.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'capture_target': None, 'manual_backup': {}, 'layout_pos': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'line_on': False, 'lines': [{'on': True, 'pct': 50.0, 'color': '#ffffff', 'len': 0, 'h': 4, 'w': 2}], 'hk_ver': 108, 'my_size': 14, 'my_fg': '#ffd966', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
+BG = '#111315'
+PANEL = '#1b1e22'
+GOLD = '#e3cf94'
+GOLD_DIM = '#4b5058'
+TEXT = '#e6e6e6'
+DEFAULT = {'hp': None, 'qi': None, 'sens': 1.0, 'font_size': 8, 'hp_text': '#ff6b6b', 'qi_text': '#bfe9ff', 'icon': None, 'timer_on': True, 'stop_delay': 1.0, 'stop_zero_on': False, 'stop_at_zero': False, 'stop_gone_on': True, 'match_thr': 0.6, 'ocr_on': True, 'dps_open': True, 'dps_on': False, 'team_box_on': False, 'dps_inline': False, 'team_area': None, 'dmg_area': None, 'team_box_pos': None, 'team_size': 18, 'team_fg': '#ffffff', 'team_bg': '#111315', 'team_bg_on': False, 'show_hp_pct': True, 'show_qi_pct': True, 'hide_after': 10.0, 'auto_hide': True, 'auto_hud': True, 'auto_profiles': {}, 'capture_target': None, 'manual_backup': {}, 'layout_pos': {}, 'diamond_confirmed': False, 'diamond_encounters': 0, 'reset_hotkey': 'F10', 'save_hotkey': '', 'line_on': False, 'lines': [{'on': True, 'pct': 50.0, 'color': '#ffffff', 'len': 0, 'h': 4, 'w': 2}], 'hk_ver': 108, 'my_size': 14, 'my_fg': '#e3cf94', 'my_bg': '#000000', 'my_bg_on': False, 'cfg_ver': 2, 'thr_ver': 1101}
 
 LINE_DEFAULT = {'on': True, 'pct': 50.0, 'color': '#ffffff', 'len': 0, 'h': 4, 'w': 2}
 
@@ -193,6 +227,18 @@ def load_config():
     lines = cfg.get('lines')
     cfg['lines'] = [norm_line(x) for x in lines] if isinstance(lines, list) else [dict(LINE_DEFAULT)]
     return cfg
+
+def wait_parent_exit():
+    pid = os.environ.pop('GUJABOSS_RESTART_PID', None)
+    if not pid:
+        return
+    try:
+        h = ctypes.windll.kernel32.OpenProcess(1048576, False, int(pid))
+        if h:
+            ctypes.windll.kernel32.WaitForSingleObject(h, 8000)
+            ctypes.windll.kernel32.CloseHandle(h)
+    except Exception:
+        time.sleep(1.5)
 
 def save_config(cfg):
     tmp_path = None
@@ -365,6 +411,11 @@ def bar_cand(img, r, sens):
         if ok:
             return ('fill', raw, k)
     return (region_look(img), raw, k)
+
+def fill_strength(img, r, sens):
+    img = cut_band(img, r)
+    raw, k, purity = measure(img, r, sens)
+    return (k, purity, img.shape[1])
 SCALES = [round(float(s), 2) for s in np.arange(0.5, 1.61, 0.1)]
 
 def redness(arr_bgr):
@@ -543,10 +594,6 @@ def id_score(a, a_trunc, b, b_trunc):
     return difflib.SequenceMatcher(None, a, b).ratio()
 
 def match_unique(sc, exact, thr):
-    """Order-independent 1-to-1 match of rows to candidates.
-    Stage 1 takes exact matches that are unique on both sides. Stage 2 takes a remaining row's best
-    candidate only if it beats the row's next candidate and every rival row by AMBIG_MARGIN.
-    Returns ({row: candidate}, rows left uncertain)."""
     n = len(sc)
     m = len(sc[0]) if n else 0
     out = {}
@@ -648,7 +695,7 @@ def parse_damage_rows(lines):
             continue
         used.add(best)
         raw = other[best]['text'].strip()
-        rows.append({'raw': raw, 'key': name_key(raw), 'trunc': raw.endswith(('.', '…')), 'value': nm['value'], 'yc': yc})
+        rows.append({'raw': raw, 'key': name_key(raw), 'trunc': raw.endswith(('.', '…')), 'value': nm['value'], 'yc': yc, 'nx0': other[best]['x0'], 'nx1': nm['x1']})
     for i, ln in enumerate(other):
         if i in used:
             continue
@@ -656,9 +703,19 @@ def parse_damage_rows(lines):
         if sp is None:
             continue
         raw = sp[0]
-        rows.append({'raw': raw, 'key': name_key(raw), 'trunc': raw.endswith(('.', '…')), 'value': sp[2], 'yc': (ln['y0'] + ln['y1']) / 2})
+        rows.append({'raw': raw, 'key': name_key(raw), 'trunc': raw.endswith(('.', '…')), 'value': sp[2], 'yc': (ln['y0'] + ln['y1']) / 2, 'nx0': ln['x0'], 'nx1': ln['x1']})
     rows.sort(key=lambda r: r['yc'])
-    return rows
+    return drop_stray_rows(rows)
+
+def drop_stray_rows(rows):
+    if len(rows) < 3:
+        return rows
+    xs0 = sorted((r['nx0'] for r in rows))
+    xs1 = sorted((r['nx1'] for r in rows))
+    m0, m1 = (xs0[len(xs0) // 2], xs1[len(xs1) // 2])
+    tol = max(10.0, 0.06 * (m1 - m0))
+    keep = [r for r in rows if abs(r['nx0'] - m0) <= tol and abs(r['nx1'] - m1) <= tol]
+    return keep if len(keep) * 2 > len(rows) else rows
 
 def parse_team_rows(lines):
     rows = []
@@ -723,7 +780,6 @@ def fmt_dps(v):
     return '—' if r is None else f'{r:,}'
 
 def freshness(rec, ref):
-    """Players whose last accepted read is recent at time ref and who were not missing from a later live read."""
     st = rec.get('dmg_sample_t')
     ages = {k: ref - t for k, t in rec.get('dmg_t', {}).items()}
     fresh = [k for k, t in rec.get('dmg_t', {}).items() if ref - t <= DMG_STALE and not (st is not None and st <= ref and st > t and t < ref)]
@@ -1398,12 +1454,29 @@ def hud_locate_bars(frame):
                 continue
             tolerance = max(3, round(0.006 * w))
             if max(abs(x - u), abs(x + w - u - t)) > tolerance:
-                continue
+                wide = max(10, round(0.035 * w))
+                if not (u <= x + tolerance and u + t >= x + w - tolerance and x - u <= wide and u + t - x - w <= wide):
+                    continue
+                u, t = (x, w)
             if abs(x + w / 2 - width / 2) > max(2, w * 0.005):
                 continue
             hb, qb = ((x, y, w, h), (u, v, t, k))
             if has_right_empty_track(frame, hb, qb) or has_right_empty_track(frame, qb, hb):
                 continue
+            pairs.append((hb, qb))
+    if len(pairs) > 1 and len(hp) == 1:
+        x, y, w, h = hp[0]
+        want = y + h + max(3, round(0.0073 * w))
+        ranked = sorted(pairs, key=lambda p: abs(p[1][1] - want))
+        near = abs(ranked[0][1][1] - want)
+        if near <= 1 and abs(ranked[1][1][1] - want) >= near + 2:
+            pairs = [ranked[0]]
+    if not pairs and len(hp) == 1:
+        x, y, w, h = hp[0]
+        gap = max(3, round(0.0073 * w))
+        hb = (x, y, w, h)
+        qb = (x, y + h + gap, w, gap)
+        if qb[1] + qb[3] < frame.shape[0] and not has_right_empty_track(frame, hb, None):
             pairs.append((hb, qb))
     return pairs[0] if len(pairs) == 1 else None
 
@@ -1954,6 +2027,15 @@ class App:
         self.icon_scale = None
         self.icon_hits = 0
         self.icon_matched = False
+        self.hp_start_t = None
+        self.panel_t = None
+        self.panel_hist = []
+        self.panel_cand = None
+        self.hpt_pts = []
+        self.hpt_base = None
+        self.hpt_first = None
+        self.hpt_n = 0
+        self.hpt_t2 = None
         self.name_t = -99.0
         self.name_text = ''
         self.name_last_job = 0.0
@@ -1961,15 +2043,33 @@ class App:
         self.name_onset = None
         self.name_miss_since = None
         self.icon_first = 0.0
+        self.tgt_hits = 0
+        self.tgt_first = 0.0
+        self.stop_reason = ''
+        self.stop_gap = 0.0
+        self.edge_hist = []
+        self.edge_base = None
+        self.edge_t = None
+        self.edge_cnt = 0
+        self.edge_first = None
+        self.log_edge_t0 = None
+        self.tgt_tpl = (None, [])
+        self.tgt_done = True
+        self.start_src = ''
+        self.log_hp_t0 = None
+        self.log_tgt_t0 = None
         self.icon_gone_since = None
         self.need_absent = False
         self.tstate = 'idle'
         self.t0 = 0.0
         self.final = 0.0
         self.hp_seen = False
+        self.fill_last = 0.0
+        self.nofill_since = None
         self.zero_since = None
         self.icon_last = 0.0
         self.hp_fill_last = 100.0
+        self.hp_k_last = 0
         self.bar_state = 'gone'
         self.gone_since = time.perf_counter()
         self.cand = None
@@ -2053,7 +2153,7 @@ class App:
         except Exception:
             pass
         self.root.overrideredirect(True)
-        self.root.attributes('-topmost', True)
+        self.root.attributes('-topmost', False)
         self.root.configure(bg=GOLD)
         self.root.geometry('+40+40')
         if cv2_disabled_auto:
@@ -2098,6 +2198,7 @@ class App:
         right.grid(row=0, column=1, sticky='n', padx=(12, 0))
         self.auto_hud = tk.BooleanVar(value=bool(self.cfg.get('auto_hud', True)))
         self.chk(left, 'Auto-detect HUD', self.auto_hud, self.on_auto_hud_toggle)
+        self.btn(left, 'Auto capture (all)', self.auto_capture_all)
         hrow1 = tk.Frame(left, bg=BG)
         hrow1.pack(fill='x')
         b_redet = self.btn(hrow1, 'Re-detect HUD', self.redetect_hud)
@@ -2140,12 +2241,11 @@ class App:
         self.chk(left, 'Show lines', self.line_on, lambda: self.setv('line_on', bool(self.line_on.get())))
         self.btn(left, 'HP threshold', self.open_line_win)
         self.ocr_on = tk.BooleanVar(value=bool(self.cfg.get('ocr_on', True)))
-        self.chk(left, 'Text reader (restart to apply)', self.ocr_on, lambda: self.setv('ocr_on', bool(self.ocr_on.get())))
+        self.chk(left, 'Text reader', self.ocr_on, self.on_ocr_toggle)
         tf = tk.LabelFrame(right, text=' Timer ', bg=BG, fg=GOLD, bd=0, highlightthickness=1, highlightbackground=GOLD_DIM, font=('Segoe UI', 9, 'bold'), padx=8, pady=6)
         tf.pack(fill='x')
         self.timer_on = tk.BooleanVar(value=bool(self.cfg['timer_on']))
         self.chk(tf, 'Enable timer', self.timer_on, self.on_timer_toggle)
-        self.num_row(tf, 'Pre-count (s)', 'pre_count', 0, 30, 0.05)
         b_ic = self.btn(tf, 'Mark icon area', lambda: self.mark('icon'))
         b_ic.bind('<Button-3>', lambda _e: self.use_auto_detection(['icon']))
         row = tk.Frame(tf, bg=BG)
@@ -2210,10 +2310,12 @@ class App:
         c_dps = self.chk(dinner, 'DPS', self.dps_on, self.on_dps_toggle)
         self.team_box_on = tk.BooleanVar(value=bool(self.cfg['team_box_on']))
         c_team = self.chk(dinner, 'Team DPS', self.team_box_on, self.on_dps_toggle)
+        self.dps_inline = tk.BooleanVar(value=bool(self.cfg.get('dps_inline', False)))
+        c_inl = self.chk(dinner, 'Show DPS beside names', self.dps_inline, lambda: self.setv('dps_inline', bool(self.dps_inline.get())))
         self.box_preview = tk.BooleanVar(value=False)
         c_show = self.chk(dinner, 'Show', self.box_preview)
         if not self.ocr_enabled:
-            for c in (c_dps, c_team, c_show):
+            for c in (c_dps, c_team, c_inl, c_show):
                 c.configure(state='disabled', disabledforeground='#6b6b6b')
         drow = tk.Frame(dinner, bg=BG)
         drow.pack(fill='x')
@@ -2274,8 +2376,18 @@ class App:
         if cv2 is not None:
             self.hud_worker = HudWorker(lambda: self.hud_state, self.hud_q)
             self.hud_worker.start()
+        self.center_window()
         self.tick()
         self.hk_poll()
+
+    def center_window(self):
+        try:
+            self.root.update_idletasks()
+            w, h = (self.root.winfo_reqwidth(), self.root.winfo_reqheight())
+            sw, sh = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+            self.root.geometry(f'+{max((sw - w) // 2, 0)}+{max((sh - h) // 2, 0)}')
+        except Exception:
+            pass
 
     def hwnd(self):
         return ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
@@ -2296,7 +2408,7 @@ class App:
     def restore_after_style(self):
         self.root.deiconify()
         self.root.lift()
-        self.root.attributes('-topmost', True)
+        self.root.attributes('-topmost', False)
 
     def minimize(self):
         try:
@@ -2316,7 +2428,7 @@ class App:
             self.root.overrideredirect(True)
         if e.widget is self.root:
             self.root.lift()
-            self.root.attributes('-topmost', True)
+            self.root.attributes('-topmost', False)
 
     def hide_to_tray(self):
         if pystray is None:
@@ -2343,7 +2455,7 @@ class App:
             self.tray = None
         self.root.deiconify()
         self.root.lift()
-        self.root.attributes('-topmost', True)
+        self.root.attributes('-topmost', False)
         try:
             ctypes.windll.user32.ShowWindow(self.hwnd(), 9)
         except Exception:
@@ -3068,6 +3180,10 @@ class App:
         cands.sort(key=lambda r: (0 if is_game_window(r) else 1, -(r['width'] * r['height'])))
         win = tk.Toplevel(self.root)
         win.title('Select game window')
+        try:
+            win.iconbitmap(ICON)
+        except Exception:
+            pass
         win.attributes('-topmost', True)
         win.configure(bg=BG)
         cur = self.cfg.get('capture_target')
@@ -3130,6 +3246,104 @@ class App:
                 self.hud_update_state()
             if not self.client_paused and self.hud_worker is not None:
                 self.hud_worker.wake(reset=True)
+
+    def ask_restart(self, turning_on):
+        win = tk.Toplevel(self.root)
+        win.title('Restart needed')
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        try:
+            win.iconbitmap(ICON)
+        except Exception:
+            pass
+        try:
+            win.attributes('-topmost', True)
+        except Exception:
+            pass
+        win.transient(self.root)
+        tk.Frame(win, bg=GOLD, height=1).pack(fill='x')
+        box = tk.Frame(win, bg=BG, padx=18, pady=14)
+        box.pack()
+        word = 'on' if turning_on else 'off'
+        tk.Label(box, text=f'Turning the text reader {word} needs a restart.', bg=BG, fg=GOLD, font=('Segoe UI', 10, 'bold')).pack(anchor='w')
+        tk.Label(box, text='Your settings are saved and the program opens again by itself.', bg=BG, fg=TEXT, font=('Segoe UI', 9), justify='left').pack(anchor='w', pady=(6, 10))
+        result = [False]
+        def choose(v):
+            result[0] = v
+            win.destroy()
+        row = tk.Frame(box, bg=BG)
+        row.pack(fill='x')
+        b_ok = self.btn(row, 'Restart now', lambda: choose(True))
+        b_ok.pack_configure(side='left', fill='x', expand=True, padx=(0, 3))
+        b_no = self.btn(row, 'Cancel', lambda: choose(False))
+        b_no.pack_configure(side='left', fill='x', expand=True, padx=(3, 0))
+        win.protocol('WM_DELETE_WINDOW', lambda: choose(False))
+        win.update_idletasks()
+        try:
+            x = self.root.winfo_rootx() + (self.root.winfo_width() - win.winfo_width()) // 2
+            y = self.root.winfo_rooty() + (self.root.winfo_height() - win.winfo_height()) // 3
+            win.geometry(f'+{max(x, 0)}+{max(y, 0)}')
+        except Exception:
+            pass
+        try:
+            win.grab_set()
+        except Exception:
+            pass
+        b_ok.focus_set()
+        self.root.wait_window(win)
+        return result[0]
+
+    def on_ocr_toggle(self):
+        new = bool(self.ocr_on.get())
+        if new == bool(self.cfg.get('ocr_on', True)):
+            return
+        if self.ask_restart(new):
+            self.setv('ocr_on', new)
+            self.restart_app()
+        else:
+            self.ocr_on.set(not new)
+
+    def restart_app(self):
+        exe = sys.executable
+        cmd = [exe] if getattr(sys, 'frozen', False) else [exe, os.path.abspath(sys.argv[0])]
+        env = dict(os.environ)
+        env['GUJABOSS_RESTART_PID'] = str(os.getpid())
+        env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
+        env.pop('_MEIPASS2', None)
+        flags = 8 | 512 if os.name == 'nt' else 0
+        try:
+            subprocess.Popen(cmd, cwd=APP_DIR, env=env, creationflags=flags, close_fds=True)
+        except Exception:
+            log_error('restart')
+            self.set_status('Restart failed. Close the program and open it again.')
+            return
+        self.quit()
+
+    def auto_capture_all(self):
+        if cv2 is None:
+            self.use_auto_detection()
+            return
+        names = {'hp': 'HP', 'qi': 'Qi', 'icon': 'icon', 'team_area': 'team list', 'dmg_area': 'damage panel'}
+        kept = [k for k in names if isinstance(self.cfg.get(k), dict) and self.cfg[k].get('source') == 'manual']
+        todo = [k for k in names if k not in kept]
+        if todo:
+            self.use_auto_detection(todo)
+        self.cap_deadline = time.monotonic() + 25.0
+        note = (' Kept your marked: ' + ', '.join(names[k] for k in kept) + '.') if kept else ''
+        self.set_status('Auto capture: looking for ' + (', '.join(names[k] for k in todo) or 'nothing new') + '.' + note)
+        self.root.after(500, self.auto_capture_poll)
+
+    def auto_capture_poll(self):
+        names = (('hp', 'HP'), ('qi', 'Qi'), ('icon', 'icon'), ('team_area', 'team list'), ('dmg_area', 'damage panel'))
+        found = [n for k, n in names if isinstance(self.cfg.get(k), dict)]
+        missing = [n for k, n in names if not isinstance(self.cfg.get(k), dict)]
+        if not missing:
+            self.set_status('Auto capture done: ' + ', '.join(found) + '.')
+            return
+        if time.monotonic() >= getattr(self, 'cap_deadline', 0):
+            self.set_status('Auto capture found: ' + (', '.join(found) or 'nothing') + '. Not found: ' + ', '.join(missing) + '. Open a fight view with the bars and panels showing, then click again.')
+            return
+        self.root.after(500, self.auto_capture_poll)
 
     def redetect_hud(self):
         if cv2 is None:
@@ -3508,7 +3722,7 @@ class App:
                     break
             return
         running = self.tstate == 'run'
-        reading = running or (self.tstate == 'done' and self.rec is not None and not self.rec['finalized'] and self.rec['read_until'] is not None and now <= self.rec['read_until'])
+        reading = running or (self.tstate == 'done' and self.rec is not None and not self.rec['finalized'] and self.rec['read_until'] is not None and now <= self.rec['read_until'] and (self.rec['read_from'] is None or now >= self.rec['read_from']))
         dmg_due = bool(reading and self.rec is not None and self.cfg.get('dmg_area') and now - self.last_dmg_job >= OCR_DMG_EVERY)
         w = self.ocr
         ocr_free = bool(w is not None and w.ready and w.jobs.qsize() < 2 and not dmg_due)
@@ -3690,6 +3904,11 @@ class App:
         self.final = 0.0
         self.zero_since = None
         self.icon_hits = 0
+        self.hp_start_t = None
+        self.panel_t = None
+        self.panel_cand = None
+        self.panel_hist = []
+        self.hp_track_reset()
         self.last_client_check = 0.0
         self.pause_revalidate = False
         self.resume_at = None
@@ -3764,29 +3983,34 @@ class App:
                 if bar_gone and now - self.diamond_miss_since >= STOP_CONFIRM:
                     self.diamond_in_enc = False
         self.icon_matched = red_hit or diamond_trigger
-        by_name = not self.icon_matched and self.name_ok(now)
+        by_name = not red_hit and self.name_ok(now)
         if self.icon_matched or by_name:
             if red_hit:
                 self.icon_scale = sc
-            self.icon_hits += 1
-            if self.icon_hits == 1:
-                self.icon_first = now
-                if by_name and self.name_onset is not None and (0 <= now - self.name_onset <= NAME_BACK):
-                    self.icon_first = self.name_onset
+            if red_hit or by_name:
+                self.icon_hits += 1
+                if self.icon_hits == 1:
+                    self.icon_first = now
+                    if by_name and self.name_onset is not None and (0 <= now - self.name_onset <= NAME_BACK):
+                        self.icon_first = self.name_onset
+            else:
+                self.icon_hits = 0
             self.icon_gone_since = None
             self.icon_last = now
             if by_name:
                 self.icon_var.set(f'Found by name: {self.name_text[:18]}')
-            else:
+            elif red_hit:
                 self.icon_var.set('Boss icon found')
+            else:
+                self.icon_var.set('')
         else:
             self.icon_hits = 0
             if self.icon_gone_since is None:
                 self.icon_gone_since = now
             elif self.need_absent and now - self.icon_gone_since >= 1.0:
                 self.need_absent = False
-            if diamond_hit and not self.diamond_confirmed and self.diamond_encounters == 1:
-                self.icon_var.set('Confirming boss icon (1/2) - waiting for 2nd encounter')
+            if diamond_hit:
+                self.icon_var.set('')
             else:
                 self.icon_var.set('Looking for boss icon')
 
@@ -3879,11 +4103,140 @@ class App:
     def icon_ready(self):
         return bool(self.cfg.get('icon')) and (bool(self.templates) or self.diamond_confirmed)
 
+    def qi_shield_ok(self, now):
+        if self.tstate != 'run' or not self.icon_ready():
+            return True
+        return now - self.icon_last < SHIELD_ICON_WINDOW
+
+    def stop_end(self):
+        end = self.gone_since
+        if end is not None and self.icon_ready() and self.icon_last is not None and abs(self.icon_last - end) <= 3.0:
+            end = max(self.icon_last, end - GONE_BACK)
+        return end
+
+    def apply_tgt(self, est):
+        return
+
+    def edge_reset(self):
+        self.edge_hist = []
+        self.edge_base = None
+        self.edge_t = None
+        self.edge_cnt = 0
+        self.edge_first = None
+
+    def edge_scan(self, now):
+        r = self.cfg.get('hp')
+        if not isinstance(r, dict) or not self.cfg.get('timer_on'):
+            return
+        m = self.mon
+        x0, y0 = (max(int(r['x']) - 24, 0), max(int(r['y']) - 4, 0))
+        x1, y1 = (min(int(r['x'] + r['w']) + 24, int(m['width'])), min(int(r['y'] + r['h']) + 4, int(m['height'])))
+        if x1 - x0 < 100 or y1 - y0 < 6:
+            return
+        img = self.grab({'x': x0, 'y': y0, 'w': x1 - x0, 'h': y1 - y0})
+        c0 = max((img.shape[0] - 4) // 2, 0)
+        band = img[c0:c0 + 4, :, :3].astype(np.int16)
+        red = ((band[:, :, 2] - np.maximum(band[:, :, 0], band[:, :, 1])) > 60) & (band[:, :, 2] > 140)
+        cols = np.flatnonzero(red.mean(axis=0) > 0.6)
+        ln = int(cols[-1] - cols[0] + 1) if len(cols) >= 20 else 0
+        if self.edge_t is not None:
+            if now - self.edge_t > EDGE_EXPIRE:
+                self.edge_reset()
+            return
+        hist = self.edge_hist
+        hist.append((now, ln))
+        while hist and now - hist[0][0] > EDGE_STATIC + 0.3:
+            hist.pop(0)
+        if self.edge_base is None:
+            if len(hist) >= 12 and now - hist[0][0] >= EDGE_STATIC:
+                lens = [v for _, v in hist]
+                if min(lens) > 100 and max(lens) - min(lens) <= 1:
+                    self.edge_base = int(np.median(lens))
+            return
+        if ln > self.edge_base + 1:
+            self.edge_base = None
+            self.edge_cnt = 0
+            self.edge_first = None
+            return
+        if ln <= self.edge_base - 1:
+            if self.edge_cnt == 0:
+                self.edge_first = now
+            self.edge_cnt += 1
+            if self.edge_cnt >= EDGE_SUSTAIN:
+                self.edge_t = self.edge_first
+        else:
+            self.edge_cnt = 0
+            self.edge_first = None
+
+    def tgt_templates(self, bw):
+        key, lst = self.tgt_tpl
+        if key == bw:
+            return lst
+        base = self.template_base
+        lst = []
+        if base is not None:
+            s_est = 0.036 * bw / max(base.shape)
+            img = Image.fromarray((base * 255).astype(np.uint8))
+            cur = max(0.3, s_est * 0.7)
+            while cur <= s_est * 1.4:
+                w, h = (max(6, int(img.width * cur)), max(6, int(img.height * cur)))
+                t = np.asarray(img.resize((w, h), Image.LANCZOS), dtype=np.float32) / 255.0
+                if t.sum() >= 8:
+                    tz = t - t.mean()
+                    norm = float(np.sqrt((tz ** 2).sum()))
+                    if norm > 0.001:
+                        lst.append((round(cur, 2), tz, norm))
+                cur += 0.05
+        self.tgt_tpl = (bw, lst)
+        return lst
+
+    def tgt_scan(self, now):
+        r = self.cfg.get('hp')
+        if not isinstance(r, dict) or self.capture_paused():
+            self.tgt_hits = 0
+            return
+        w = int(r['w'])
+        rect = {'x': int(r['x'] + 0.40 * w), 'y': int(r['y'] - 0.045 * w), 'w': int(0.60 * w), 'h': int(0.05 * w)}
+        if rect['y'] < 0 or not region_fits(rect, self.mon):
+            self.tgt_hits = 0
+            return
+        tl = self.tgt_templates(w)
+        if not tl:
+            self.tgt_hits = 0
+            return
+        score, _ = best_match(redness(self.grab(rect)), tl)
+        if score >= TGT_THR:
+            self.tgt_hits += 1
+            if self.tgt_hits == 1:
+                self.tgt_first = now
+        else:
+            self.tgt_hits = max(self.tgt_hits - 1, 0)
+
+    def write_start_log(self):
+        try:
+            def rel(v):
+                return 'none' if v is None else f'{v - self.t0:+.2f}'
+            line = (f"{time.strftime('%Y-%m-%d %H:%M:%S')}  final={self.final:.2f}s  start_used={self.start_src or '?'}  "
+                    f"hp_start_vs_used={rel(self.log_hp_t0)}  edge_start_vs_used={rel(self.log_edge_t0)}  target_icon_start_vs_used={rel(self.log_tgt_t0)}  stop={self.stop_reason or '?'}  stop_backdated={self.stop_gap:.2f}s\n")
+            with open(os.path.join(APP_DIR, 'start_log.txt'), 'a', encoding='utf-8') as fh:
+                fh.write(line)
+        except Exception:
+            pass
+
     def finish_timer(self, end, now=None):
         now = time.perf_counter() if now is None else now
         self.final = max(float(end) - self.t0, 0.0)
+        self.stop_gap = now - float(end)
+        self.write_start_log()
+        self.stop_reason = ''
+        self.tgt_hits = 0
         self.done_at = now
         self.tstate = 'done'
+        self.hp_start_t = None
+        self.panel_t = None
+        self.panel_cand = None
+        self.panel_hist = []
+        self.hp_track_reset()
         if self.icon_gone_since is not None and now - self.icon_gone_since >= 1.0:
             self.need_absent = False
         else:
@@ -3902,7 +4255,8 @@ class App:
                 self.prev_label()
             self.freeze_dps(rec)
             if self.can_read_dmg() or rec['in_flight'] > 0:
-                rec['read_until'] = now + DONE_READ if self.can_read_dmg() else now
+                rec['read_from'] = now + DONE_DELAY if self.can_read_dmg() else now
+                rec['read_until'] = rec['read_from'] + DONE_READ if self.can_read_dmg() else now
                 rec['wait_until'] = rec['read_until'] + FINALIZE_GRACE
                 rec['finalized'] = False
                 self.pending_recs[rec['id']] = rec
@@ -3948,26 +4302,66 @@ class App:
             self.timer_var.set(text)
             return text
         if self.tstate in ('idle', 'done'):
+            if self.cfg.get('timer_on') and self.bar_state == 'fill':
+                self.edge_scan(now)
             if self.frame_no % 2 == 0:
                 self.scan_icon(now)
-            if not self.need_absent and self.icon_hits >= 2:
+                self.panel_scan(now)
+                if self.cfg.get('timer_on'):
+                    self.tgt_scan(now)
+                else:
+                    self.tgt_hits = 0
+            if not self.need_absent and (self.icon_hits >= 2 or self.hp_start_t is not None):
                 self.close_rec(now)
-                self.t0 = self.icon_first - float(self.cfg['pre_count'])
+                tgt_est = self.tgt_first - TGT_LAG if self.tgt_hits >= TGT_HITS else None
+                if self.icon_hits >= 2:
+                    self.t0 = self.icon_first
+                    self.start_src = 'icon'
+                    self.log_hp_t0 = None
+                else:
+                    self.t0 = self.hp_start_t - HP_START_LAG
+                    self.start_src = 'hp'
+                    self.log_hp_t0 = self.t0
+                    if self.edge_t is not None:
+                        e_est = self.edge_t - EDGE_LAG
+                        self.log_edge_t0 = e_est
+                        if -EDGE_BEHIND <= self.t0 - e_est <= EDGE_AHEAD:
+                            self.t0 = e_est
+                            self.start_src = 'edge'
+                self.log_tgt_t0 = tgt_est
+                self.tgt_done = self.icon_hits >= 2
+                if tgt_est is not None and self.start_src == 'hp':
+                    self.apply_tgt(tgt_est)
+                self.hp_start_t = None
+                self.hp_track_reset()
                 self.tstate = 'run'
                 self.hp_seen = False
+                self.fill_last = now
                 self.zero_since = None
                 self.resume_at = None
                 self.icon_last = now
                 self.last_team_job = 0.0
                 self.run_started = now
                 self.rec_start(now)
+        if self.tstate == 'run' and not self.tgt_done:
+            if now - self.run_started > TGT_REFINE_WINDOW:
+                self.tgt_done = True
+            else:
+                if self.frame_no % 2 == 0:
+                    self.tgt_scan(now)
+                if self.tgt_hits >= TGT_HITS:
+                    self.log_tgt_t0 = self.tgt_first - TGT_LAG
+                    self.apply_tgt(self.log_tgt_t0)
+                    self.tgt_done = True
         if self.tstate == 'run':
             st = self.bar_state
-            if st in ('fill', 'empty'):
+            if st == 'fill' or self.qi_cand == 'fill' or (st == 'empty' and not self.icon_ready()):
                 self.icon_last = now
                 self.icon_gone_since = None
             elif self.frame_no % 2 == 0:
                 self.scan_icon(now)
+            if st == 'fill':
+                self.fill_last = now
             if st == 'fill' and self.last_pct.get('hp', 0.0) > 0.0:
                 self.hp_seen = True
                 self.zero_since = None
@@ -3975,18 +4369,30 @@ class App:
             if self.hp_seen:
                 if self.cfg['stop_gone_on'] and st == 'gone' and (self.gone_since is not None):
                     if now - self.gone_since >= STOP_CONFIRM and icon_absent:
-                        self.finish_timer(self.gone_since, now)
+                        self.stop_reason = 'gone'
+                        self.finish_timer(self.stop_end(), now)
+                elif self.cfg['stop_gone_on'] and st == 'empty' and self.icon_ready() and icon_absent and (self.hp_fill_last <= HP_ZERO_MAX):
+                    self.stop_reason = 'empty'
+                    self.finish_timer(max(self.icon_last, self.state_t), now)
+                elif self.cfg['stop_gone_on'] and st == 'shield' and self.icon_ready() and (now - self.icon_last >= SHIELD_STOP_AFTER):
+                    self.stop_reason = 'shield'
+                    self.finish_timer(self.icon_last, now)
                 elif self.cfg['stop_zero_on'] and st == 'empty' and (self.hp_fill_last <= HP_ZERO_MAX):
                     if self.zero_since is None:
                         self.zero_since = self.state_t
                     if now - self.zero_since >= float(self.cfg['stop_delay']):
                         end = self.zero_since if self.cfg['stop_at_zero'] else now
+                        self.stop_reason = 'zero'
                         self.finish_timer(end, now)
                 elif st != 'empty':
                     self.zero_since = None
+            if self.tstate == 'run' and st != 'fill' and now - self.fill_last >= FILL_LOST_STOP and (not self.icon_ready() or now - self.icon_last >= SHIELD_STOP_AFTER):
+                end = self.icon_last if self.icon_ready() else self.fill_last
+                self.stop_reason = 'fill-lost'
+                self.finish_timer(end, now)
         if self.tstate == 'run':
             pending = self.hp_seen and self.cfg['stop_gone_on'] and (self.bar_state == 'gone') and (self.gone_since is not None) and self.icon_ready() and (now - self.icon_last >= 0.5)
-            text = fmt_time((self.gone_since if pending else now) - self.t0)
+            text = fmt_time((self.stop_end() if pending else now) - self.t0)
         elif self.tstate == 'done':
             text = fmt_time(self.final)
         else:
@@ -4047,7 +4453,7 @@ class App:
                 except (TypeError, ValueError):
                     pass
         if px is None:
-            px, py = (max(int(m['width']) - max(260, tw), 0) + int(m['left']), 220 + int(m['top']))
+            px, py = (20 + int(m['left']), 20 + int(m['top']))
         px, py = clamp_box_origin(px, py, tw, th, m)
         try:
             tbox.geometry(f'+{px}+{py}')
@@ -4080,8 +4486,10 @@ class App:
         self.tb_val = tk.Label(inner, text='—', bg=BG, fg='#ffffff', font=('Consolas', 18, 'bold'), padx=16, pady=2)
         self.tb_val.pack()
         self.tb_inner, self.tb_title = (inner, t)
+        self.tb_rows = tk.Frame(inner, bg=BG)
+        self.tb_rows_sig = None
         self.apply_team_style()
-        for w in (self.tbox, inner, t, self.tb_val):
+        for w in (self.tbox, inner, t, self.tb_val, self.tb_rows):
             w.bind('<ButtonPress-1>', self.tb_press)
             w.bind('<B1-Motion>', self.tb_move)
             w.bind('<ButtonRelease-1>', self.tb_release)
@@ -4092,7 +4500,7 @@ class App:
     def apply_team_style(self):
         if self.tbox is None:
             return
-        on = bool(self.cfg.get('team_bg_on', True))
+        on = bool(self.cfg.get('team_bg_on', False))
         bg = self.valid_color('team_bg') if on else BOX_KEY
         fg = self.valid_color('team_fg')
         size = max(8, min(60, int(self.cfg.get('team_size', 18))))
@@ -4104,17 +4512,81 @@ class App:
         self.tb_inner.configure(bg=bg)
         self.tb_title.configure(bg=bg, font=('Segoe UI', max(7, int(size / 2.2)), 'bold'))
         self.tb_val.configure(bg=bg, fg=fg, font=('Consolas', size, 'bold'))
+        self.tb_rows.configure(bg=bg)
+        self.tb_rows_sig = None
+
+    def update_dlist(self, rec, fresh, collapsed):
+        rows = []
+        if rec is not None and self.tstate in ('run', 'done') and not collapsed:
+            for k, total in rec['dmg'].items():
+                try:
+                    total = float(total)
+                except (TypeError, ValueError):
+                    continue
+                rows.append((total, self.display_name(rec, k), rec['dps'].get(k), k in fresh))
+            rows.sort(key=lambda r: -r[0])
+        sig = tuple((n, int(t), None if d is None else round_dps(d), f) for t, n, d, f in rows)
+        if sig == self.tb_rows_sig:
+            return
+        self.tb_rows_sig = sig
+        for w in self.tb_rows.winfo_children():
+            w.destroy()
+        if not rows:
+            self.tb_rows.pack_forget()
+            return
+        on = bool(self.cfg.get('team_bg_on', False))
+        bg = self.valid_color('team_bg') if on else BOX_KEY
+        fg = self.valid_color('team_fg')
+        size = max(8, min(60, int(self.cfg.get('team_size', 18))))
+        self.tb_rows.pack(fill='x', padx=8, pady=(0, 6))
+        small = max(9, int(size / 1.5))
+        rh = int(small * 2.5)
+        W = max(340, int(size * 19))
+        total_all = sum(r[0] for r in rows) or 1.0
+        cv = tk.Canvas(self.tb_rows, width=W, height=rh * len(rows), bg=bg, highlightthickness=0, bd=0, cursor='fleur')
+        cv.pack()
+        for i, (total, name, dps, ok) in enumerate(rows):
+            y0 = i * rh + 2
+            y1 = (i + 1) * rh - 2
+            cv.create_rectangle(0, y0, W, y1, fill=BAR_TRACK, outline='')
+            cv.create_rectangle(0, y0, max(3, int(W * total / total_all)), y1, fill=BAR_FILL if ok else BAR_STALE, outline='')
+            ym = (y0 + y1) // 2
+            col = fg if ok else STALE_FG
+            cv.create_text(8, ym, text=name, anchor='w', fill=col, font=('Segoe UI', small, 'bold'))
+            cv.create_text(W - 8, ym, text=f'{int(total):,}', anchor='e', fill=col, font=('Segoe UI', small, 'bold italic'))
+            if dps is not None:
+                cv.create_text(W - 12 - int(small * 9.5), ym, text=fmt_dps(dps) + '/s', anchor='e', fill=GOLD if ok else STALE_FG, font=('Segoe UI', max(7, small - 2), 'bold'))
+        cv.bind('<ButtonPress-1>', self.tb_press)
+        cv.bind('<B1-Motion>', self.tb_move)
+        cv.bind('<ButtonRelease-1>', self.tb_release)
+        self.clamp_tbox()
+
+    def clamp_tbox(self):
+        try:
+            self.tbox.update_idletasks()
+            tw, th = self._tbox_size()
+            x, y = clamp_box_origin(int(self.tbox.winfo_x()), int(self.tbox.winfo_y()), tw, th, self.mon)
+            self.tbox.geometry(f'+{x}+{y}')
+        except Exception:
+            pass
 
     def tb_press(self, e):
+        self.tb_moved = False
+        self.tb_down = e.widget
         self.tb_off = (e.x_root - self.tbox.winfo_x(), e.y_root - self.tbox.winfo_y())
 
     def tb_move(self, e):
+        self.tb_moved = True
         m = self.mon
         tw, th = self._tbox_size()
         x, y = clamp_box_origin(e.x_root - self.tb_off[0], e.y_root - self.tb_off[1], tw, th, m)
         self.tbox.geometry(f'+{x}+{y}')
 
     def tb_release(self, e):
+        if not getattr(self, 'tb_moved', True) and getattr(self, 'tb_down', None) is self.tb_title:
+            self.setv('tbox_collapsed', not self.cfg.get('tbox_collapsed', False))
+            self.tb_title_last = None
+            return
         m = self.mon
         tw, th = self._tbox_size()
         x, y = (int(self.tbox.winfo_x()), int(self.tbox.winfo_y()))
@@ -4184,7 +4656,7 @@ class App:
             'id': self.fight_seq, 'wall': time.time(), 't0': self.t0,
             'run_started': self.run_started or now,
             's': [], 'd': [], 'names': {}, 'final': None, 'final_dps': None,
-            'done_at': None, 'read_until': None, 'wait_until': None,
+            'done_at': None, 'read_from': None, 'read_until': None, 'wait_until': None,
             'finalized': False, 'pending_save': False, 'stop_save_at': None,
             'folder': None, 'in_flight': 0,
             'dmg': {}, 'dmg_rej': {}, 'dmg_t': {}, 'dmg_trunc': set(),
@@ -4370,6 +4842,17 @@ class App:
                 out.append({'id': s['id'], 'key': cons, 'keys': name_variants(cons), 'name': Counter(raws).most_common(1)[0][0] if raws else ''})
         return out
 
+    def same_player_new_name(self, rec, r):
+        for k0, v0 in rec['dmg'].items():
+            if abs(float(v0) - float(r['value'])) <= max(1.0, 0.002 * float(r['value'])):
+                a, b = (rec['dmg_full'].get(k0, k0), r['key'])
+                n = 0
+                while n < min(len(a), len(b)) and a[n] == b[n]:
+                    n += 1
+                if n >= 4:
+                    return True
+        return False
+
     def place_keys(self, rec):
         roster, keys = (rec['roster'], list(rec['dmg']))
         sc = [[name_score(rec['dmg_full'].get(k, k), k in rec['dmg_trunc'], s.get('keys', ())) for s in roster] for k in keys]
@@ -4477,6 +4960,15 @@ class App:
                         self.hud_update_state()
             elif len(rows) >= expected:
                 self.dmg_short_reads = 0
+        roster_now = rec['roster'] or self.team_roster()
+        if len(roster_now) >= 2 and len(rows) > len(roster_now):
+            ranked = sorted(((name_score(r['key'], r['trunc'], sl.get('keys', ())), i, j) for i, r in enumerate(rows) for j, sl in enumerate(roster_now)), reverse=True)
+            used_rows, used_slots_now = set(), set()
+            for _v, i, j in ranked:
+                if i not in used_rows and j not in used_slots_now:
+                    used_rows.add(i)
+                    used_slots_now.add(j)
+            rows = [r for i, r in enumerate(rows) if i in used_rows]
         keys, trunc, full = (list(rec['dmg']), rec['dmg_trunc'], rec['dmg_full'])
         roster_keys = {s.get('key') or max(s['keys'], key=len) for s in rec['roster'] if s.get('keys') or s.get('key')}
         sc = []
@@ -4498,6 +4990,9 @@ class App:
                 k = keys[assign[i]]
                 is_new = False
             elif i in unsure or max(sc[i], default=0.0) >= ID_THR or new_keys.count(r['key']) > 1:
+                unsure.add(i)
+                continue
+            elif (not is_final) and self.same_player_new_name(rec, r):
                 unsure.add(i)
                 continue
             else:
@@ -4575,18 +5070,25 @@ class App:
         if rec is not None and self.tstate in ('run', 'done'):
             fresh, ages = self.rec_freshness(rec, now)
             if not fresh:
-                title = 'TEAM DPS · Unavailable'
+                title = 'TEAM DPS'
             else:
                 val = fmt_dps(sum((rec['dps'][k] for k in fresh)))
                 if len(fresh) < len(ages):
-                    title = 'TEAM DPS · Partial (' + ', '.join((rec['names'].get(k) or k for k in fresh)) + ')'
+                    title = 'TEAM DPS'
         if val != self.tb_last:
             self.tb_val.configure(text=val)
             self.tb_last = val
         tt = getattr(self, 'tb_title', None)
+        collapsed = bool(self.cfg.get('tbox_collapsed', False))
+        title = ('▸ ' if collapsed else '▾ ') + title
         if tt is not None and title != getattr(self, 'tb_title_last', None):
             tt.configure(text=title)
             self.tb_title_last = title
+        try:
+            fresh_keys = set(self.rec_freshness(rec, now)[0]) if rec is not None and self.tstate in ('run', 'done') else set()
+            self.update_dlist(rec, fresh_keys, collapsed)
+        except Exception:
+            log_error('dlist')
         if not (self.cfg.get('dps_on') or self.cfg.get('team_box_on')):
             if self.dps_msg.get():
                 self.dps_msg.set('')
@@ -4620,7 +5122,7 @@ class App:
         if not w.ready:
             return
         running = self.tstate == 'run'
-        reading = running or (self.tstate == 'done' and self.rec is not None and (not self.rec['finalized']) and (self.rec['read_until'] is not None) and (now <= self.rec['read_until']))
+        reading = running or (self.tstate == 'done' and self.rec is not None and (not self.rec['finalized']) and (self.rec['read_until'] is not None) and (now <= self.rec['read_until']) and (self.rec['read_from'] is None or now >= self.rec['read_from']))
         if reading and self.rec is not None and self.cfg.get('dmg_area') and (now - self.last_dmg_job >= OCR_DMG_EVERY) and (w.jobs.qsize() < 2):
             img = self.grab_region('dmg_area')
             if img is not None and w.submit('dmg', img, now, self.rec['id']):
@@ -4641,7 +5143,7 @@ class App:
         self.finalize_tick(now)
 
     def draw_dps(self, now=None):
-        if not (self.cfg.get('dps_on') and self.show.get() and (not self.hidden) and (self.tstate in ('run', 'done'))):
+        if not (self.cfg.get('dps_on') and self.cfg.get('dps_inline', False) and self.show.get() and (not self.hidden) and (self.tstate in ('run', 'done'))):
             return
         ta = self.cfg.get('team_area')
         rec = self.rec
@@ -4801,6 +5303,84 @@ class App:
             self.canvas.create_text(cx + dx, cy + dy, text=text, font=font, fill='black', anchor=anchor)
         self.canvas.create_text(cx, cy, text=text, font=font, fill=color, anchor=anchor)
 
+    def panel_scan(self, now):
+        r = self.cfg.get('dmg_area')
+        if not isinstance(r, dict) or not self.cfg.get('timer_on') or self.bar_state != 'fill' or self.panel_t is not None or self.need_absent:
+            self.panel_hist = []
+            self.panel_cand = None
+            return
+        img = self.grab_region('dmg_area')
+        if img is None:
+            return
+        w = img.shape[1]
+        col = img[:, int(w * 0.55):, :3].astype(np.float32)
+        luma = col[:, :, 2] * 0.299 + col[:, :, 1] * 0.587 + col[:, :, 0] * 0.114
+        c = int((luma > 200).sum())
+        hist = self.panel_hist
+        hist.append((now, c))
+        while hist and now - hist[0][0] > 2.5:
+            hist.pop(0)
+        cand = self.panel_cand
+        if cand is not None:
+            base, level, t_first = cand
+            if c < base + 0.5 * (level - base) if level > base else c > base + 0.5 * (level - base):
+                self.panel_cand = None
+            elif now - t_first >= PANEL_HOLD:
+                self.panel_t = t_first
+                self.panel_cand = None
+                self.panel_hist = []
+            return
+        old = [v for t, v in hist if now - t >= 0.4]
+        if len(old) < 5:
+            return
+        base = float(np.median(old))
+        if max(old) - min(old) <= max(40.0, 0.25 * base) and abs(c - base) >= max(60.0, 0.3 * base):
+            self.panel_cand = (base, float(c), now)
+
+    def hp_track_reset(self):
+        self.edge_reset()
+        self.hpt_base = None
+        self.hpt_first = None
+        self.hpt_n = 0
+        self.hpt_t2 = None
+        self.hpt_pts = []
+
+    def hp_track(self, now, raw):
+        if self.tstate == 'run' or self.hp_start_t is not None or not self.cfg.get('timer_on'):
+            return
+        smooth = self.last_pct.get('hp', raw)
+        if self.hpt_base is None or smooth > self.hpt_base:
+            self.hpt_base = smooth
+            self.hpt_first = None
+            self.hpt_pts = []
+            return
+        dip = self.hpt_base - smooth
+        if self.panel_t is not None:
+            if now - self.panel_t > PANEL_WINDOW:
+                self.panel_t = None
+            elif dip >= HP_DIP_PANEL:
+                self.hp_start_t = self.panel_t - PANEL_LAG
+                return
+        if dip < HP_DIP_RECOVER:
+            self.hpt_first = None
+            self.hpt_pts = []
+            return
+        if self.hpt_first is None:
+            if dip < HP_DIP_BEGIN:
+                return
+            self.hpt_first = now
+        if now - self.hpt_first > HP_DIP_WINDOW:
+            self.hpt_base = smooth
+            self.hpt_first = None
+            self.hpt_pts = []
+            return
+        if dip >= HP_DIP_DONE:
+            pt = self.panel_t if self.panel_t is not None else (self.panel_cand[2] if self.panel_cand is not None else None)
+            if pt is not None and abs((pt - PANEL_LAG) - self.hpt_first) <= 3.0:
+                self.hp_start_t = pt - PANEL_LAG
+            else:
+                self.hp_start_t = self.hpt_first - HP_START_LAG
+
     def push(self, key, value):
         hist = self.hist.setdefault(key, [])
         hist.append(value)
@@ -4830,13 +5410,24 @@ class App:
         if img is None:
             return False
         cand, raw, k = bar_cand(img, r, self.cfg['sens'])
-        if cand == 'gone' and self.qi_cand not in (None, 'gone'):
+        if cand == 'fill':
+            self.hp_k_last = k
+        elif cand in ('shield', 'gone') and self.bar_state == 'fill' and self.hp_k_last > 0:
+            kk, pur, ww = fill_strength(img, r, self.cfg['sens'])
+            if kk >= 3 and pur >= 0.8 and abs(kk - self.hp_k_last) <= max(8, 0.04 * ww):
+                cand = 'fill'
+                self.hp_k_last = kk
+        if cand == 'gone' and self.qi_cand not in (None, 'gone') and self.qi_shield_ok(now):
             cand = 'shield'
         self.vote(cand, now)
+        if self.tstate != 'run' and self.bar_state == 'gone' and self.gone_since is not None and now - self.gone_since >= HP_GONE_RESET:
+            self.hp_start_t = None
+            self.hp_track_reset()
         if not self.pause_revalidate and cand == self.bar_state:
             if cand == 'fill':
                 self.push('hp', raw)
                 self.hp_fill_last = self.last_pct['hp']
+                self.hp_track(now, raw)
             elif cand == 'empty' and self.hp_fill_last <= HP_ZERO_MAX:
                 self.hist['hp'] = [0.0]
                 self.last_pct['hp'] = 0.0
@@ -4915,13 +5506,18 @@ class App:
             self.name_scan(now)
         except Exception:
             log_error('name scan')
+        if self.bar_state in ('gone', 'shield'):
+            if self.nofill_since is None:
+                self.nofill_since = now
+        else:
+            self.nofill_since = None
         text = self.timer_step(now)
         try:
             self.rec_sample(now)
         except Exception:
             log_error('record')
         finalizing = self.rec is not None and self.tstate == 'done' and (not self.rec['finalized'])
-        hide = self.cfg.get('auto_hide', True) and has_hp and (not self.pause_revalidate) and (self.bar_state == 'gone') and (self.gone_since is not None) and (now - self.gone_since >= float(self.cfg.get('hide_after', 5.0))) and (not finalizing)
+        hide = self.cfg.get('auto_hide', True) and has_hp and (not self.pause_revalidate) and ((self.bar_state == 'gone' and self.gone_since is not None and now - self.gone_since >= float(self.cfg.get('hide_after', 5.0))) or (self.tstate != 'run' and self.nofill_since is not None and now - self.nofill_since >= float(self.cfg.get('hide_after', 5.0)))) and (not finalizing)
         if hide and (not self.hidden) and (self.tstate == 'done'):
             self.reset_timer(now, require_absent=False)
             text = None
@@ -4981,5 +5577,17 @@ class App:
 
     def run(self):
         self.root.mainloop()
+def lower_priority():
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)
+    except Exception:
+        pass
+
 if __name__ == '__main__':
+    wait_parent_exit()
+    lower_priority()
     App().run()
