@@ -1437,12 +1437,35 @@ def hud_bar_strips(mask, scale):
         if mask[y:y + h, x:x + w].mean() >= 0.78:
             yield (x, y, w, h)
 
+HUD_GAINS = (1.4, 2.0, 2.8)
+
 def hud_locate_bars(frame):
     if cv2 is None or frame is None or frame.size == 0:
         return None
+    found = _hud_locate_bars(frame, True)
+    if found is not None:
+        return found
     height, width = frame.shape[:2]
+    half = int(0.25 * min(height, width * 9 / 16))
+    quick = frame[:round(0.32 * height):2, max(0, width // 2 - half):width // 2 + half:6, :3].astype(np.int16)
+    weak = (quick[:, :, 2] > 50) & (quick[:, :, 2] - quick[:, :, 1] > 17) & (quick[:, :, 2] - quick[:, :, 0] > 15)
+    if quick.size == 0 or float(weak.mean(axis=1).max()) < 0.7 or float((weak & (quick[:, :, 2] > 185)).mean(axis=1).max()) >= 0.7:
+        return None
+    for gain in HUD_GAINS:
+        found = _hud_locate_bars(frame, False, gain)
+        if found is not None and found[0][3] >= 0.008 * found[0][2]:
+            return found
+    return None
+
+def _hud_locate_bars(frame, allow_hp_only, gain=1.0):
+    height, width = frame.shape[:2]
+    if gain != 1.0:
+        frame = cv2.convertScaleAbs(frame[:round(0.32 * height), :, :3], alpha=gain)
+        top = frame
+    else:
+        top = frame[:round(0.32 * height), :, :3]
     scale = min(height, width * 9 / 16)
-    b, g, r = cv2.split(frame[:round(0.32 * height), :, :3].astype(np.int16))
+    b, g, r = cv2.split(top.astype(np.int16))
     hp = list(hud_bar_strips((r > 140) & (r - g > 48) & (r - b > 42), scale))
     if not hp:
         return None
@@ -1463,7 +1486,7 @@ def hud_locate_bars(frame):
             hb, qb = ((x, y, w, h), (u, v, t, k))
             if has_right_empty_track(frame, hb, qb) or has_right_empty_track(frame, qb, hb):
                 continue
-            pairs.append((hb, qb))
+            pairs.append((hb, (x, v, w, k)))
     if len(pairs) > 1 and len(hp) == 1:
         x, y, w, h = hp[0]
         want = y + h + max(3, round(0.0073 * w))
@@ -1471,7 +1494,7 @@ def hud_locate_bars(frame):
         near = abs(ranked[0][1][1] - want)
         if near <= 1 and abs(ranked[1][1][1] - want) >= near + 2:
             pairs = [ranked[0]]
-    if not pairs and len(hp) == 1:
+    if allow_hp_only and not pairs and len(hp) == 1:
         x, y, w, h = hp[0]
         gap = max(3, round(0.0073 * w))
         hb = (x, y, w, h)
@@ -1509,6 +1532,18 @@ def hud_diamond_pattern(d):
     dist = np.abs(yy - (d - 1) / 2.0) + np.abs(xx - (d - 1) / 2.0)
     return np.exp(-((dist - 0.433 * d) / max(0.85, d * 0.055)) ** 2).astype(np.float32)
 
+TIP_THR = 0.70
+
+def hud_diamond_tips(lum, d):
+    h, w = lum.shape[:2]
+    k, a = (max(3, round(0.23 * d)), round(0.2 * d))
+    if d < 12 or h < d or w < d:
+        return None
+    pat = hud_diamond_pattern(d)
+    up = cv2.matchTemplate(lum[:h - d + k, a:w - a], pat[:k, a:d - a], cv2.TM_CCOEFF_NORMED)
+    dn = cv2.matchTemplate(lum[d - k:, a:w - a], pat[d - k:, a:d - a], cv2.TM_CCOEFF_NORMED)
+    return np.nan_to_num(np.minimum(up, dn))
+
 def hud_match_diamond(bgr):
     if cv2 is None or bgr is None or bgr.size == 0:
         return (0.0, None)
@@ -1516,13 +1551,14 @@ def hud_match_diamond(bgr):
     if min(h, w) < 8:
         return (0.0, None)
     lum = cv2.cvtColor(bgr[:, :, :3], cv2.COLOR_BGR2GRAY).astype(np.float32)
-    if float(lum.std()) < 19.0:
+    contrast = float(lum.std())
+    if contrast < 6.0:
         return (0.0, None)
     d_max = min(h, w)
     d_min = max(8, round(d_max * 0.55))
     step = 1 if d_max - d_min <= 24 else 2
     best = (0.0, None)
-    for d in range(d_min, d_max + 1, step):
+    for d in range(d_min, d_max + 1, step) if contrast >= 19.0 else ():
         pat = hud_diamond_pattern(d)
         if float(pat.std()) < 0.01:
             continue
@@ -1530,6 +1566,11 @@ def hud_match_diamond(bgr):
         _, sc, _, (i, j) = cv2.minMaxLoc(scores)
         if sc > best[0] and float(lum[j:j + d, i:i + d].std()) >= 19.0:
             best = (float(sc), d)
+    if best[0] < 0.40:
+        for d in range(max(12, d_min), d_max + 1, step):
+            tips = hud_diamond_tips(lum, d)
+            if tips is not None and float(tips.max()) >= TIP_THR:
+                return (float(tips.max()), d)
     return best
 
 def hud_find_icon(frame, bars, red_template=None):
@@ -1562,6 +1603,17 @@ def hud_find_icon(frame, bars, red_template=None):
             if float(channel[j:j + d, i:i + d].std()) < (19.0 if kind == 'diamond' else 0.09):
                 continue
             best = (float(score), kind, hud_rect(frame, l + i - 2, t + j - 2, l + i + d + 2, t + j + d + 2))
+    if best is None:
+        for d in range(max(12, round(0.045 * bw)), min(w, h, round(0.077 * bw)) + 1):
+            tips = hud_diamond_tips(lum, d)
+            if tips is None:
+                continue
+            _, score, _, (i, j) = cv2.minMaxLoc(tips)
+            if score < TIP_THR or (best and score <= best[0]):
+                continue
+            if abs(l + i + d / 2.0 - cx) > 0.016 * bw or abs(t + j + d / 2.0 - cy) > 0.014 * bw:
+                continue
+            best = (float(score), 'diamond', hud_rect(frame, l + i - 2, t + j - 2, l + i + d + 2, t + j + d + 2))
     return {'type': best[1], 'box': best[2]} if best else None
 
 def hud_find_team(frame):
@@ -1570,7 +1622,9 @@ def hud_find_team(frame):
     h, w = frame.shape[:2]
     s = hud_scale(frame)
     left = frame[:, :round(0.45 * w), :3]
-    white = (left.min(axis=2) > 153).astype(np.uint8)
+    low = left.min(axis=2)
+    peak = float(np.percentile(low[::2, ::2], 99.5))
+    white = (low > (153 if peak >= 180 else max(60.0, 0.71 * peak))).astype(np.uint8)
     kernel = np.ones((1, max(3, round(0.028 * s) | 1)), np.uint8)
     clean = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel)
     stats = cv2.connectedComponentsWithStats(clean)[2][1:].tolist()
@@ -2833,7 +2887,7 @@ class App:
         self.template_base = None
         self.template_red = None
         self.template_pil = None
-        for path in (TEMPLATE_USER, TEMPLATE_BUNDLED):
+        for path in (TEMPLATE_BUNDLED, TEMPLATE_USER):
             if os.path.exists(path):
                 try:
                     pil = Image.open(path).convert('RGBA')
@@ -4136,7 +4190,10 @@ class App:
         img = self.grab({'x': x0, 'y': y0, 'w': x1 - x0, 'h': y1 - y0})
         c0 = max((img.shape[0] - 4) // 2, 0)
         band = img[c0:c0 + 4, :, :3].astype(np.int16)
-        red = ((band[:, :, 2] - np.maximum(band[:, :, 0], band[:, :, 1])) > 60) & (band[:, :, 2] > 140)
+        ref = r.get('ref') or (0, 0, 255)
+        d_thr = max(12.0, min(60.0, 0.53 * (ref[2] - max(ref[0], ref[1]))))
+        r_thr = max(24.0, min(140.0, 0.66 * ref[2]))
+        red = ((band[:, :, 2] - np.maximum(band[:, :, 0], band[:, :, 1])) > d_thr) & (band[:, :, 2] > r_thr)
         cols = np.flatnonzero(red.mean(axis=0) > 0.6)
         ln = int(cols[-1] - cols[0] + 1) if len(cols) >= 20 else 0
         if self.edge_t is not None:
@@ -5273,6 +5330,11 @@ class App:
             self.icon_scale = None
             self.clear_name_state()
             self.ensure_icon_templates(min(r['w'], r['h']))
+            try:
+                if hud_match_diamond(np.ascontiguousarray(self.grab(r)[:, :, :3]))[0] >= 0.40:
+                    r['kind'] = 'diamond'
+            except Exception:
+                pass
         elif key == 'team_area':
             self.team_slots = []
             self.last_team_job = 0.0
@@ -5415,6 +5477,11 @@ class App:
         elif cand in ('shield', 'gone') and self.bar_state == 'fill' and self.hp_k_last > 0:
             kk, pur, ww = fill_strength(img, r, self.cfg['sens'])
             if kk >= 3 and pur >= 0.8 and abs(kk - self.hp_k_last) <= max(8, 0.04 * ww):
+                cand = 'fill'
+                self.hp_k_last = kk
+        elif cand in ('shield', 'gone') and self.tstate == 'run' and self.hp_k_last > 0:
+            kk, pur, ww = fill_strength(img, r, self.cfg['sens'])
+            if pur >= 0.9 and kk >= 0.05 * ww and self.hp_k_last - 0.25 * ww <= kk <= self.hp_k_last + max(8, 0.04 * ww):
                 cand = 'fill'
                 self.hp_k_last = kk
         if cand == 'gone' and self.qi_cand not in (None, 'gone') and self.qi_shield_ok(now):
