@@ -83,9 +83,10 @@ GONE_BACK = 0.3
 EDGE_LAG = 0.1
 EDGE_STATIC = 1.0
 EDGE_SUSTAIN = 3
-EDGE_BEHIND = 1.0
 EDGE_AHEAD = 4.0
 EDGE_EXPIRE = 12.0
+EDGE_MAX_DROP = 0.1
+EDGE_UNDO = 4
 TGT_HITS = 6
 TGT_THR = 0.42
 TGT_REFINE_WINDOW = 8.0
@@ -395,6 +396,46 @@ def skip_trail(img, r, k, y0, y1):
         i += 1
     return last
 
+def hide_own_text(img, r, sens, spans):
+    w = img.shape[1]
+    out = None
+    for a, b in spans:
+        a, b = (max(int(a), 0), min(int(b), w))
+        if b - a < 2 or a < 8 or b > w - 8:
+            continue
+        if out is None:
+            out = img.copy()
+        side = 6
+        ref = np.array(r['ref'], dtype=np.uint8)
+        band = cut_band(img, r)
+        white = (band[:, :, :3].min(axis=2) > 170).mean(axis=0) >= 0.4 * r['f0']
+        ok = (col_fraction(band, r['ref'], r['tol'] * sens) >= 0.5 * r['f0']) | white
+        left = float(ok[a - side:a].mean()) >= 0.5
+        right = float(ok[b:b + side].mean()) >= 0.5 or bool(ok[b])
+        if left and right:
+            cut = b
+        elif left:
+            cut = (a + b) // 2
+        else:
+            cut = a
+        out[:, a:cut, :3] = ref
+        if cut < b:
+            out[:, cut:b] = img[:, min(b + 2, w - 1)][:, None]
+    return img if out is None else out
+
+def bar_shaded(img, r, k):
+    band = cut_band(img, r)[:, :, :3].astype(np.float32)
+    w = band.shape[1]
+    if k < 0.2 * w or w - k < max(8, 0.015 * w):
+        return False
+    part = np.median(band, axis=0) / np.maximum(np.array(r['ref'], dtype=np.float32), 1.0)
+    inside, outside = (part[max(k - 14, 0):k - 3], part[min(k + 4, w - 4):k + 16])
+    if len(inside) == 0 or len(outside) == 0 or float(outside.mean()) < 0.75 * float(inside.mean()):
+        return False
+    rest = part[k:]
+    red = rest[:, 2] >= 0.6 * rest[:, :2].max(axis=1)
+    return bool((red & (rest[:, 2] > 0.2)).mean() >= 0.7)
+
 def bar_cand(img, r, sens):
     img = cut_band(img, r)
     raw, k, purity = measure(img, r, sens)
@@ -561,6 +602,10 @@ def preview_image(img, k):
     return tk.PhotoImage(data=data)
 _CONF = str.maketrans({'j': 'l', 'i': 'l', '1': 'l', '|': 'l', '!': 'l', '0': 'o', 'q': 'o', 'g': 'c', '5': 's', '$': 's', '8': 'b', '2': 'z'})
 
+def has_name(s):
+    alpha = [ch for ch in s or '' if ch.isalpha()]
+    return len(alpha) >= 2 or any((ord(ch) >= 0x2E80 for ch in alpha))
+
 def name_key(s):
     s = ''.join((ch for ch in (s or '').lower() if ch.isalnum()))
     return s.translate(_CONF)
@@ -662,7 +707,7 @@ def _split_joined_damage(text):
         if m:
             name, num_txt = (m.group(1).strip(), m.group(2).strip())
             val = parse_damage(num_txt)
-            if val is not None and sum((c.isalpha() for c in name)) >= 2 and (not _is_exact_header(name)):
+            if val is not None and has_name(name) and (not _is_exact_header(name)):
                 return (name, num_txt, val)
     return None
 
@@ -683,7 +728,7 @@ def parse_damage_rows(lines):
         best, bd = (None, None)
         for i, n in enumerate(other):
             t = n['text'].strip()
-            if i in used or sum((ch.isalpha() for ch in t)) < 2 or n['x0'] >= nm['x0']:
+            if i in used or not has_name(t) or n['x0'] >= nm['x0']:
                 continue
             h = max(n['y1'] - n['y0'], nm['y1'] - nm['y0'])
             dy = abs((n['y0'] + n['y1']) / 2 - yc)
@@ -721,10 +766,10 @@ def parse_team_rows(lines):
     rows = []
     for ln in lines:
         t = ln['text'].strip()
-        if sum((ch.isalpha() for ch in t)) < 2 or ln['conf'] < 0.45:
+        if not has_name(t) or ln['conf'] < 0.45:
             continue
         k = name_key(t)
-        if len(k) < 2:
+        if not has_name(k):
             continue
         rows.append({'text': t, 'key': k, 'x1': ln['x1'], 'yc': (ln['y0'] + ln['y1']) / 2})
     rows.sort(key=lambda r: r['yc'])
@@ -1680,7 +1725,7 @@ def hud_damage_geometry(frame, words, team_count=None, excl=()):
             continue
         other.append((x0, y0, x1, y1, cy, text))
     for x0, y0, x1, y1, cy, text in other:
-        named = sum((ch.isalpha() for ch in text)) >= 2
+        named = has_name(text)
         if any((abs(ny - cy) <= max(6.0, 0.9 * (y1 - y0)) and x0 < nleft for _nr, ny, nleft in numbers)):
             if named:
                 name_tokens.append((x0, cy, x1))
@@ -2136,6 +2181,9 @@ class App:
         self.minimized = False
         self.qi_cand = None
         self.qi_data = None
+        self.qi_zero_n = 0
+        self.hp_now = None
+        self.hp_shaded = False
         self.ocr = None
         self.cfg['ocr_on'] = False
         self.ocr_enabled = False
@@ -4034,7 +4082,7 @@ class App:
                 if bar_gone and now - self.diamond_miss_since >= STOP_CONFIRM:
                     self.diamond_in_enc = False
         self.icon_matched = red_hit or diamond_trigger
-        by_name = not red_hit and self.name_ok(now)
+        by_name = not red_hit and r.get('kind') != 'diamond' and self.name_ok(now)
         if self.icon_matched or by_name:
             if red_hit:
                 self.icon_scale = sc
@@ -4122,7 +4170,7 @@ class App:
         if self.capture_paused() or self.pause_revalidate:
             return
         r = self.cfg.get('icon')
-        if not (self.cfg.get('timer_on') and r) or (self.tstate == 'run' and self.bar_state in ('fill', 'empty')):
+        if not (self.cfg.get('timer_on') and r) or r.get('kind') == 'diamond' or (self.tstate == 'run' and self.bar_state in ('fill', 'empty')):
             self.name_miss_since = None
             return
         if self.icon_matched or (self.cfg.get('hp') and self.bar_state == 'gone'):
@@ -4174,6 +4222,7 @@ class App:
         self.edge_t = None
         self.edge_cnt = 0
         self.edge_first = None
+        self.edge_back = 0
 
     def edge_scan(self, now):
         r = self.cfg.get('hp')
@@ -4193,9 +4242,18 @@ class App:
         red = ((band[:, :, 2] - np.maximum(band[:, :, 0], band[:, :, 1])) > d_thr) & (band[:, :, 2] > r_thr)
         cols = np.flatnonzero(red.mean(axis=0) > 0.6)
         ln = int(cols[-1] - cols[0] + 1) if len(cols) >= 20 else 0
+        if self.edge_base is not None and ln < (1.0 - EDGE_MAX_DROP) * self.edge_base:
+            return
         if self.edge_t is not None:
             if now - self.edge_t > EDGE_EXPIRE:
                 self.edge_reset()
+                return
+            self.edge_back = self.edge_back + 1 if ln >= self.edge_base else 0
+            if self.edge_back >= EDGE_UNDO:
+                self.edge_t = None
+                self.edge_first = None
+                self.edge_cnt = 0
+                self.edge_back = 0
             return
         hist = self.edge_hist
         hist.append((now, ln))
@@ -4356,7 +4414,7 @@ class App:
             self.timer_var.set(text)
             return text
         if self.tstate in ('idle', 'done'):
-            if self.cfg.get('timer_on') and self.bar_state == 'fill':
+            if self.cfg.get('timer_on') and self.bar_state == 'fill' and not self.hp_shaded:
                 self.edge_scan(now)
             if self.frame_no % 2 == 0:
                 self.scan_icon(now)
@@ -4365,10 +4423,11 @@ class App:
                     self.tgt_scan(now)
                 else:
                     self.tgt_hits = 0
-            if not self.need_absent and (self.icon_hits >= 2 or self.hp_start_t is not None):
+            icon_go = self.icon_hits >= 2 and (self.bar_state == 'fill' or not self.cfg.get('hp'))
+            if not self.need_absent and (icon_go or self.hp_start_t is not None):
                 self.close_rec(now)
                 tgt_est = self.tgt_first - TGT_LAG if self.tgt_hits >= TGT_HITS else None
-                if self.icon_hits >= 2:
+                if icon_go:
                     self.t0 = self.icon_first
                     self.start_src = 'icon'
                     self.log_hp_t0 = None
@@ -4379,11 +4438,11 @@ class App:
                     if self.edge_t is not None:
                         e_est = self.edge_t - EDGE_LAG
                         self.log_edge_t0 = e_est
-                        if -EDGE_BEHIND <= self.t0 - e_est <= EDGE_AHEAD:
+                        if -PANEL_WINDOW <= self.t0 - e_est <= EDGE_AHEAD:
                             self.t0 = e_est
                             self.start_src = 'edge'
                 self.log_tgt_t0 = tgt_est
-                self.tgt_done = self.icon_hits >= 2
+                self.tgt_done = icon_go
                 if tgt_est is not None and self.start_src == 'hp':
                     self.apply_tgt(tgt_est)
                 self.hp_start_t = None
@@ -5364,7 +5423,7 @@ class App:
 
     def panel_scan(self, now):
         r = self.cfg.get('dmg_area')
-        if not isinstance(r, dict) or not self.cfg.get('timer_on') or self.bar_state != 'fill' or self.panel_t is not None or self.need_absent:
+        if not isinstance(r, dict) or not self.cfg.get('timer_on') or self.bar_state != 'fill' or self.hp_shaded or self.panel_t is not None or self.need_absent:
             self.panel_hist = []
             self.panel_cand = None
             return
@@ -5448,6 +5507,17 @@ class App:
         if self.pct_stale:
             self.pct_stale.discard(key)
 
+    def own_text_spans(self, r):
+        out = []
+        for d in getattr(self, 'dtext', {}).values():
+            if not getattr(d, 'shown', False):
+                continue
+            if d.cy + d.h / 2.0 - 5 <= r['y'] or d.cy - d.h / 2.0 + 5 >= r['y'] + r['h']:
+                continue
+            half = (d.w - 12) / 2.0 + 4
+            out.append((round(d.cx - half) - r['x'], round(d.cx + half) - r['x']))
+        return out
+
     def vote(self, cand, now):
         if cand == self.cand:
             self.cand_n += 1
@@ -5468,7 +5538,23 @@ class App:
         img = self.grab_region('hp')
         if img is None:
             return False
+        spans = self.own_text_spans(r)
+        seen = img
+        if spans:
+            img = hide_own_text(img, r, self.cfg['sens'], spans)
         cand, raw, k = bar_cand(img, r, self.cfg['sens'])
+        self.hp_shaded = cand == 'fill' and self.tstate != 'run' and 'hp' in self.last_pct and bar_shaded(img, r, k)
+        if self.hp_shaded:
+            raw = self.last_pct['hp']
+            self.edge_reset()
+            self.panel_t = None
+            self.panel_cand = None
+            self.panel_hist = []
+        if cand != 'fill' and spans:
+            cand = region_look(cut_band(seen, r))
+        if cand == 'empty' and self.tstate == 'run' and self.hp_fill_last > HP_ZERO_MAX:
+            cand = 'gone'
+        self.hp_now = cand
         if cand == 'fill':
             self.hp_k_last = k
         elif cand in ('shield', 'gone') and self.bar_state == 'fill' and self.hp_k_last > 0:
@@ -5511,14 +5597,38 @@ class App:
         img = self.grab_region('qi')
         if img is None:
             return
+        spans = self.own_text_spans(r)
+        seen = img
+        if spans:
+            img = hide_own_text(img, r, self.cfg['sens'], spans)
         self.qi_cand, raw, k = bar_cand(img, r, self.cfg['sens'])
+        if self.qi_cand != 'fill' and spans:
+            self.qi_cand = region_look(cut_band(seen, r))
         self.qi_data = (img, raw, k)
 
+    def qi_looks_empty(self):
+        r = self.cfg['qi']
+        band = cut_band(self.qi_data[0], r)
+        w = band.shape[1]
+        head = band[:, 4:max(12, int(0.03 * w)), :3]
+        frac = col_fraction(head, r['ref'], r['tol'] * self.cfg['sens'])
+        if float((frac >= 0.5 * r['f0']).mean()) > 0.2:
+            return False
+        weight = np.array((0.114, 0.587, 0.299))
+        return float(np.median(head @ weight)) < 0.62 * float(np.dot(r['ref'], weight))
+
     def update_qi(self, has_hp):
-        if self.qi_data is None or self.pause_revalidate:
+        if self.qi_data is None or self.pause_revalidate or (has_hp and self.hp_shaded):
             return
         if self.qi_cand not in ('fill', 'empty'):
+            if not (has_hp and self.hp_now == 'fill' and self.bar_state == 'fill' and self.qi_looks_empty()):
+                self.qi_zero_n = 0
+                return
+            self.qi_zero_n += 1
+            if self.qi_zero_n >= CONFIRM_TICKS:
+                self.push('qi', 0.0)
             return
+        self.qi_zero_n = 0
         if has_hp and (self.bar_state not in ('fill', 'empty') or self.cand not in ('fill', 'empty')):
             return
         img, raw, k = self.qi_data
@@ -5570,7 +5680,7 @@ class App:
             self.name_scan(now)
         except Exception:
             log_error('name scan')
-        if self.bar_state in ('gone', 'shield'):
+        if self.bar_state in ('gone', 'shield') or (self.bar_state == 'empty' and self.tstate != 'run'):
             if self.nofill_since is None:
                 self.nofill_since = now
         else:
