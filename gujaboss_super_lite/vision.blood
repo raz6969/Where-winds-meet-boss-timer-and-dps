@@ -1,0 +1,403 @@
+namespace gujaboss
+
+pub struct Img { w: u64, h: u64, px: Vec<u8> }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Region {
+    x: i64 = 0
+    y: i64 = 0
+    w: i64 = 0
+    h: i64 = 0
+    ref_b: f64 = 0.0
+    ref_g: f64 = 0.0
+    ref_r: f64 = 0.0
+    tol: f64 = 40.0
+    f0: f64 = 1.0
+    start0: u64 = 0
+    band0: u64 = 0
+    band1: u64 = 0
+    diamond: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Look { Fill, Empty, Shield, Gone }
+
+@derive(Copy, Eq, Show)
+pub struct Reading { look: Look, pct: f64, k: u64 }
+
+@derive(Copy, Eq, Show)
+pub struct Measure { pct: f64, k: u64, purity: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct Rows { y0: u64, y1: u64 }
+
+pub fn px_at(img: Img, x: u64, y: u64, c: u64) -> f64 { img.px[(y * img.w + x) * 4 + c].to_f64() }
+
+pub fn trunc_u(v: f64) -> u64 { if v <= 0.0 { 0 } else { std.f64.floor(v).to_u64() } }
+
+pub fn min_u(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+pub fn max_u(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+pub fn min_f(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+pub fn max_f(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+pub fn abs_f(a: f64) -> f64 { if a < 0.0 { 0.0 - a } else { a } }
+pub fn clamp_f(v: f64, lo: f64, hi: f64) -> f64 { max_f(lo, min_f(v, hi)) }
+
+fn sort_f(mut v: Vec<f64>) {
+    v.sort_by { (a: f64, b: f64) -> Ordering => if a < b { Ordering.Less } else { if a > b { Ordering.Greater } else { Ordering.Equal } } }
+}
+
+pub fn percentile(xs: [f64], q: f64) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let v = xs.to_vec()
+    sort_f(mut v)
+    let pos = q / 100.0 * (v.len() - 1).to_f64()
+    let i = trunc_u(pos)
+    let j = min_u(i + 1, v.len() - 1)
+    v[i] + (v[j] - v[i]) * (pos - i.to_f64())
+}
+
+pub fn median(xs: [f64]) -> f64 { percentile(xs, 50.0) }
+
+pub fn mean(xs: [f64]) -> f64 {
+    if xs.len() == 0 { return 0.0 }
+    let s = 0.0
+    for x in xs { s += x }
+    s / xs.len().to_f64()
+}
+
+pub fn stddev(xs: [f64]) -> f64 {
+    let m = mean(xs)
+    let s = 0.0
+    for x in xs { s += (x - m) * (x - m) }
+    if xs.len() == 0 { 0.0 } else { std.f64.sqrt(s / xs.len().to_f64()) }
+}
+
+fn mid_rows(r: Rows) -> Rows {
+    let h = r.y1 - r.y0
+    let a = trunc_u(h.to_f64() * 0.2)
+    Rows { y0: r.y0 + a, y1: r.y0 + max_u(trunc_u(h.to_f64() * 0.8), a + 1) }
+}
+
+fn all_rows(img: Img) -> Rows { Rows { y0: 0, y1: img.h } }
+
+pub fn band_rows(img: Img, r: Region) -> Rows {
+    if r.band0 < r.band1 && r.band1 <= img.h { Rows { y0: r.band0, y1: r.band1 } } else { all_rows(img) }
+}
+
+fn color_dist(img: Img, x: u64, y: u64, r: Region) -> f64 {
+    abs_f(px_at(img, x, y, 0) - r.ref_b) + abs_f(px_at(img, x, y, 1) - r.ref_g) + abs_f(px_at(img, x, y, 2) - r.ref_r)
+}
+
+pub fn col_fraction(img: Img, rows: Rows, r: Region, tol: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(img.w)
+    let n = (rows.y1 - rows.y0).to_f64()
+    for x in 0..img.w {
+        let hit: u64 = 0
+        for y in rows.y0..rows.y1 { if color_dist(img, x, y, r) <= tol { hit += 1 } }
+        out.push(hit.to_f64() / n)
+    }
+    out
+}
+
+fn is_white(img: Img, x: u64, y: u64) -> bool {
+    px_at(img, x, y, 0) > 170.0 && px_at(img, x, y, 1) > 170.0 && px_at(img, x, y, 2) > 170.0
+}
+
+fn white_fraction(img: Img, rows: Rows) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(img.w)
+    for x in 0..img.w {
+        let hit: u64 = 0
+        for y in rows.y0..rows.y1 { if is_white(img, x, y) { hit += 1 } }
+        out.push(hit.to_f64() / (rows.y1 - rows.y0).to_f64())
+    }
+    out
+}
+
+fn find_band(img: Img) -> Option<Rows> {
+    if img.h < 8 || img.w < 20 { return .None }
+    let wf = img.w.to_f64()
+    let c0 = max_u(2, trunc_u(wf * 0.01))
+    let c1 = max_u(c0 + 3, trunc_u(wf * 0.03))
+    let chroma: Vec<f64> = []
+    for y in 0..img.h {
+        let b = 0.0
+        let g = 0.0
+        let r = 0.0
+        for x in c0..c1 {
+            b += px_at(img, x, y, 0)
+            g += px_at(img, x, y, 1)
+            r += px_at(img, x, y, 2)
+        }
+        chroma.push((max_f(b, max_f(g, r)) - min_f(b, min_f(g, r))) / (c1 - c0).to_f64())
+    }
+    let best: u64 = 0
+    for y in 0..img.h { if chroma[y] > chroma[best] { best = y } }
+    let top = chroma[best]
+    if top < 40.0 { return .None }
+    let need = max_f(35.0, 0.6 * top)
+    let a = best
+    let b = best
+    while a > 0 && chroma[a - 1] >= need { a -= 1 }
+    while b + 1 < img.h && chroma[b + 1] >= need { b += 1 }
+    let n = b - a + 1
+    if n < 3 || n.to_f64() >= img.h.to_f64() * 0.9 { return .None }
+    .Some(Rows { y0: a, y1: b + 1 })
+}
+
+pub fn calibrate(img: Img, area: Region) -> Region {
+    let out = area
+    let rows = all_rows(img)
+    if find_band(img) is .Some(b) {
+        rows = b
+        out.band0 = b.y0
+        out.band1 = b.y1
+    } else {
+        out.band0 = 0
+        out.band1 = 0
+    }
+    let wf = img.w.to_f64()
+    let mid = mid_rows(rows)
+    let c0 = max_u(2, trunc_u(wf * 0.01))
+    let c1 = min_u(max_u(c0 + 3, trunc_u(wf * 0.03)), img.w)
+    let bs: Vec<f64> = []
+    let gs: Vec<f64> = []
+    let rs: Vec<f64> = []
+    for y in mid.y0..mid.y1 {
+        for x in c0..c1 {
+            bs.push(px_at(img, x, y, 0))
+            gs.push(px_at(img, x, y, 1))
+            rs.push(px_at(img, x, y, 2))
+        }
+    }
+    let (mb, mg, mr) = (median(bs), median(gs), median(rs))
+    let dev: Vec<f64> = []
+    for i in 0..bs.len() { dev.push(abs_f(bs[i] - mb) + abs_f(gs[i] - mg) + abs_f(rs[i] - mr)) }
+    out.tol = std.f64.floor(clamp_f(percentile(dev, 95.0) * 1.2 + 30.0, 40.0, 130.0))
+    out.ref_b = std.f64.floor(mb)
+    out.ref_g = std.f64.floor(mg)
+    out.ref_r = std.f64.floor(mr)
+    let frac = col_fraction(img, rows, out, out.tol)
+    out.f0 = clamp_f(median(frac.view_of()[c0..c1]), 0.2, 1.0)
+    out.start0 = 0
+    for x in 0..min_u(max_u(4, trunc_u(wf * 0.2)), img.w) {
+        if frac[x] >= 0.5 * out.f0 {
+            out.start0 = x
+            break
+        }
+    }
+    out
+}
+
+pub fn measure(img: Img, rows: Rows, r: Region, sens: f64) -> Measure {
+    let w = img.w
+    let none = Measure { pct: 0.0, k: 0, purity: 0.0 }
+    if w < 8 { return none }
+    let frac = col_fraction(img, rows, r, r.tol * sens)
+    let on: Vec<bool> = Vec.with_capacity(w)
+    let misses: i64 = 0
+    for x in 0..w {
+        let hit = frac[x] >= 0.5 * r.f0
+        on.push(hit)
+        if !hit { misses += 1 }
+    }
+    let k: u64 = 0
+    let best = misses
+    let hits: i64 = 0
+    let left_miss: i64 = 0
+    for x in 0..w {
+        if on[x] { hits += 1 } else { left_miss += 1 }
+        let score = hits + misses - left_miss
+        if score > best {
+            best = score
+            k = x + 1
+        }
+    }
+    let white = white_fraction(img, rows)
+    let ext: u64 = 0
+    while k < w && ext < 6 && white[k] >= 0.4 * r.f0 && !on[k] {
+        k += 1
+        ext += 1
+    }
+    if k == 0 { return none }
+    let inside: u64 = 0
+    for x in 0..k { if on[x] { inside += 1 } }
+    let start = r.start0
+    for x in 0..min_u(max_u(4, trunc_u(w.to_f64() * 0.2)), w) {
+        if on[x] {
+            if x < k { start = x }
+            break
+        }
+    }
+    let length = if w > r.start0 { (w - r.start0).to_f64() } else { 1.0 }
+    Measure {
+        pct: clamp_f((k.to_f64() - start.to_f64()) / length * 100.0, 0.0, 100.0)
+        k
+        purity: inside.to_f64() / k.to_f64()
+    }
+}
+
+fn luma_at(img: Img, x: u64, y: u64) -> f64 {
+    px_at(img, x, y, 2) * 0.299 + px_at(img, x, y, 1) * 0.587 + px_at(img, x, y, 0) * 0.114
+}
+
+struct LumaStats { med: Vec<f64>, dev: Vec<f64> }
+
+fn luma_cols(img: Img, rows: Rows, x0: u64) -> LumaStats {
+    let med: Vec<f64> = []
+    let dev: Vec<f64> = []
+    let col: Vec<f64> = []
+    for x in x0..img.w {
+        col.clear()
+        for y in rows.y0..rows.y1 { col.push(luma_at(img, x, y)) }
+        med.push(median(col))
+        dev.push(stddev(col))
+    }
+    LumaStats { med, dev }
+}
+
+pub fn region_look(img: Img, rows: Rows) -> Look {
+    let s = luma_cols(img, mid_rows(rows), 0)
+    let med = median(s.med)
+    let cstd = stddev(s.med)
+    if med < 72.0 && cstd < 8.0 && median(s.dev) < 14.0 { return .Empty }
+    if cstd >= 30.0 && med >= 90.0 { return .Shield }
+    .Gone
+}
+
+fn col_median(img: Img, x: u64, rows: Rows, c: u64) -> f64 {
+    let col: Vec<f64> = []
+    for y in rows.y0..rows.y1 { col.push(px_at(img, x, y, c)) }
+    median(col)
+}
+
+fn is_trail(img: Img, x: u64, rows: Rows, r: Region) -> bool {
+    let (b, g, rr) = (col_median(img, x, rows, 0), col_median(img, x, rows, 1), col_median(img, x, rows, 2))
+    for i in 0..12u64 {
+        let f = 0.3 + 0.05 * i.to_f64()
+        if abs_f(b - r.ref_b * f) + abs_f(g - r.ref_g * f) + abs_f(rr - r.ref_r * f) <= 45.0 { return true }
+    }
+    false
+}
+
+fn skip_trail(img: Img, r: Region, k: u64, rows: Rows) -> u64 {
+    let i = k
+    while i < img.w && i < k + 10 && !is_trail(img, i, rows, r) { i += 1 }
+    if i >= img.w || i >= k + 10 { return k }
+    let miss: u64 = 0
+    let last = i
+    while i < img.w {
+        if is_trail(img, i, rows, r) {
+            last = i + 1
+            miss = 0
+        } else {
+            miss += 1
+            if miss > 1 { break }
+        }
+        i += 1
+    }
+    last
+}
+
+pub fn bar_cand(img: Img, r: Region, sens: f64) -> Reading {
+    let rows = band_rows(img, r)
+    let m = measure(img, rows, r, sens)
+    if m.k >= 3 && m.purity >= 0.8 {
+        let ok = true
+        if m.k.to_f64() < img.w.to_f64() * 0.97 {
+            let mid = mid_rows(rows)
+            let k2 = skip_trail(img, r, m.k, mid)
+            let s = luma_cols(img, mid, min_u(k2 + 2, img.w - 1))
+            let dark: u64 = 0
+            for v in s.med { if v < 72.0 { dark += 1 } }
+            ok = dark.to_f64() / s.med.len().to_f64() >= 0.85 && median(s.dev) < 14.0
+        }
+        if ok { return Reading { look: .Fill, pct: m.pct, k: m.k } }
+    }
+    Reading { look: region_look(img, rows), pct: m.pct, k: m.k }
+}
+
+pub fn bar_shaded(img: Img, r: Region, k: u64) -> bool {
+    let w = img.w
+    let wf = w.to_f64()
+    if k.to_f64() < 0.2 * wf || k >= w || (w - k).to_f64() < max_f(8.0, 0.015 * wf) { return false }
+    let rows = band_rows(img, r)
+    let part: Vec<[f64; 3]> = Vec.with_capacity(w)
+    for x in 0..w {
+        part.push([
+            col_median(img, x, rows, 0) / max_f(r.ref_b, 1.0)
+            col_median(img, x, rows, 1) / max_f(r.ref_g, 1.0)
+            col_median(img, x, rows, 2) / max_f(r.ref_r, 1.0)
+        ])
+    }
+    let inside: Vec<f64> = []
+    let i0 = if k > 14 { k - 14 } else { 0 }
+    if k >= 3 { for x in i0..k - 3 { for c in 0..3u64 { inside.push(part[x][c]) } } }
+    let outside: Vec<f64> = []
+    for x in min_u(k + 4, w - 4)..min_u(k + 16, w) { for c in 0..3u64 { outside.push(part[x][c]) } }
+    if inside.len() == 0 || outside.len() == 0 || mean(outside) < 0.75 * mean(inside) { return false }
+    let red: u64 = 0
+    for x in k..w {
+        let p = part[x]
+        if p[2] >= 0.6 * max_f(p[0], p[1]) && p[2] > 0.2 { red += 1 }
+    }
+    red.to_f64() / (w - k).to_f64() >= 0.7
+}
+
+pub fn head_looks_empty(img: Img, r: Region, sens: f64) -> bool {
+    let rows = band_rows(img, r)
+    let x1 = min_u(max_u(12, trunc_u(0.03 * img.w.to_f64())), img.w)
+    if x1 <= 4 { return false }
+    let frac = col_fraction(img, rows, r, r.tol * sens)
+    let hit: u64 = 0
+    let lum: Vec<f64> = []
+    for x in 4..x1 {
+        if frac[x] >= 0.5 * r.f0 { hit += 1 }
+        for y in rows.y0..rows.y1 { lum.push(luma_at(img, x, y)) }
+    }
+    if hit.to_f64() / (x1 - 4).to_f64() > 0.2 { return false }
+    median(lum) < 0.62 * (r.ref_b * 0.114 + r.ref_g * 0.587 + r.ref_r * 0.299)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span { a: i64, b: i64 }
+
+pub fn hide_own_text(mut img: Img, r: Region, sens: f64, spans: [Span]) {
+    if spans.len() == 0 { return }
+    let w = img.w
+    let rows = band_rows(img, r)
+    let frac = col_fraction(img, rows, r, r.tol * sens)
+    let white = white_fraction(img, rows)
+    let ok: Vec<bool> = []
+    for x in 0..w { ok.push(frac[x] >= 0.5 * r.f0 || white[x] >= 0.4 * r.f0) }
+    let src = img.px.clone()
+    for s in spans {
+        let a = if s.a < 0 { 0u64 } else { s.a.to_u64() }
+        let b = if s.b < 0 { 0u64 } else { min_u(s.b.to_u64(), w) }
+        if b < a + 2 || a < 8 || b + 8 > w { continue }
+        let nl: u64 = 0
+        let nr: u64 = 0
+        for i in 0..6u64 {
+            if ok[a - 6 + i] { nl += 1 }
+            if ok[b + i] { nr += 1 }
+        }
+        let left = nl >= 3
+        let right = nr >= 3 || ok[b]
+        let cut = if left && right { b } else { if left { (a + b) / 2 } else { a } }
+        let from_x = min_u(b + 2, w - 1)
+        for y in 0..img.h {
+            for x in a..b {
+                let at = (y * w + x) * 4
+                if x < cut {
+                    img.px[at] = r.ref_b.to_u8()
+                    img.px[at + 1] = r.ref_g.to_u8()
+                    img.px[at + 2] = r.ref_r.to_u8()
+                } else {
+                    let f = (y * w + from_x) * 4
+                    img.px[at] = src[f]
+                    img.px[at + 1] = src[f + 1]
+                    img.px[at + 2] = src[f + 2]
+                }
+            }
+        }
+    }
+}

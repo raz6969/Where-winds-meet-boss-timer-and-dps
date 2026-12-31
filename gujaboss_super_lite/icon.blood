@@ -1,0 +1,268 @@
+namespace gujaboss
+
+pub struct Plane { w: u64, h: u64, v: Vec<f64> }
+
+pub struct Template { scale: f64, w: u64, h: u64, v: Vec<f64>, norm: f64 }
+
+@derive(Copy, Eq, Show)
+pub struct Match { score: f64, scale: f64 }
+
+pub fn redness(img: Img) -> Plane {
+    let v: Vec<f64> = Vec.with_capacity(img.w * img.h)
+    for y in 0..img.h {
+        for x in 0..img.w {
+            v.push(clamp_f((px_at(img, x, y, 2) - (px_at(img, x, y, 0) + px_at(img, x, y, 1)) / 2.0 - 25.0) / 80.0, 0.0, 1.0))
+        }
+    }
+    Plane { w: img.w, h: img.h, v }
+}
+
+pub fn icon_map(img: Img) -> Option<Plane> {
+    let m = redness(img)
+    for y in 0..m.h {
+        if mean(m.v.view_of()[y * m.w..(y + 1) * m.w]) > 0.5 {
+            for x in 0..m.w { m.v[y * m.w + x] = 0.0 }
+        }
+    }
+    let n: u64 = 0
+    let (x0, x1, y0, y1) = (m.w, 0u64, m.h, 0u64)
+    for y in 0..m.h {
+        for x in 0..m.w {
+            if m.v[y * m.w + x] > 0.3 {
+                n += 1
+                x0 = min_u(x0, x)
+                x1 = max_u(x1, x)
+                y0 = min_u(y0, y)
+                y1 = max_u(y1, y)
+            }
+        }
+    }
+    if n < 6 { return .None }
+    let a = if y0 > 0 { y0 - 1 } else { 0 }
+    let l = if x0 > 0 { x0 - 1 } else { 0 }
+    let b = min_u(y1 + 2, m.h)
+    let r = min_u(x1 + 2, m.w)
+    let v: Vec<f64> = []
+    for y in a..b { for x in l..r { v.push(m.v[y * m.w + x]) } }
+    .Some(Plane { w: r - l, h: b - a, v })
+}
+
+fn lanczos(x: f64) -> f64 {
+    if x == 0.0 { return 1.0 }
+    if x <= -3.0 || x >= 3.0 { return 0.0 }
+    let p = x * 3.141592653589793
+    std.f64.sin(p) / p * (std.f64.sin(p / 3.0) / (p / 3.0))
+}
+
+fn round8(v: f64) -> f64 { clamp_f(std.f64.floor(v + 0.5), 0.0, 255.0) }
+
+fn resample_line(src: [f64], at: u64, step: u64, n: u64, m: u64, mut out: Vec<f64>, out_at: u64, out_step: u64) {
+    let ratio = n.to_f64() / m.to_f64()
+    let fscale = max_f(ratio, 1.0)
+    let support = 3.0 * fscale
+    for i in 0..m {
+        let center = (i.to_f64() + 0.5) * ratio
+        let lo = trunc_u(center - support + 0.5)
+        let hi = min_u(trunc_u(center + support + 0.5), n)
+        let total = 0.0
+        let sum = 0.0
+        for j in lo..hi {
+            let k = lanczos((j.to_f64() + 0.5 - center) / fscale)
+            total += k
+            sum += k * src[at + j * step]
+        }
+        out[out_at + i * out_step] = round8(sum / total)
+    }
+}
+
+pub fn resize(p: Plane, w: u64, h: u64) -> Plane {
+    let mid: Vec<f64> = Vec.filled(w * p.h, 0.0)
+    for y in 0..p.h { resample_line(p.v, y * p.w, 1, p.w, w, mut mid, y * w, 1) }
+    let out: Vec<f64> = Vec.filled(w * h, 0.0)
+    for x in 0..w { resample_line(mid, x, w, p.h, h, mut out, x, w) }
+    Plane { w, h, v: out }
+}
+
+fn make_template(move v: Vec<f64>, w: u64, h: u64, scale: f64) -> Option<Template> {
+    let m = mean(v)
+    let s = 0.0
+    for i in 0..v.len() {
+        v[i] -= m
+        s += v[i] * v[i]
+    }
+    let norm = std.f64.sqrt(s)
+    if norm > 0.001 { .Some(Template { scale, w, h, v, norm }) } else { .None }
+}
+
+pub fn template_at(base: Plane, scale: f64) -> Option<Template> {
+    let b: Vec<f64> = []
+    for x in base.v { b.push(std.f64.floor(x * 255.0)) }
+    let w = max_u(6, trunc_u(base.w.to_f64() * scale))
+    let h = max_u(6, trunc_u(base.h.to_f64() * scale))
+    let t = resize(Plane { w: base.w, h: base.h, v: b }, w, h)
+    let sum = 0.0
+    for i in 0..t.v.len() {
+        t.v[i] = t.v[i] / 255.0
+        sum += t.v[i]
+    }
+    if sum < 8.0 { return .None }
+    make_template(move t.v, w, h, scale)
+}
+
+pub fn round1(v: f64) -> f64 { std.f64.floor(v * 10.0 + 0.5) / 10.0 }
+
+pub fn add_templates(mut list: Vec<Template>, base: Plane, target: f64) {
+    if target <= 0.0 { return }
+    let est = target / max_u(base.w, base.h).to_f64() * 0.83
+    let hi = min_f(5.5, round1(est * 1.35))
+    let cur = max_f(0.3, round1(est * 0.7))
+    while cur <= hi + 0.000001 {
+        let have = false
+        for t in list { if abs_f(t.scale - cur) < 0.01 { have = true } }
+        if !have { if template_at(base, cur) is .Some(t) { list.push(t.clone()) } }
+        cur = round1(cur + 0.1)
+    }
+}
+
+pub fn base_templates(base: Plane) -> Vec<Template> {
+    let list: Vec<Template> = []
+    for i in 5..17u64 {
+        if template_at(base, i.to_f64() / 10.0) is .Some(t) { list.push(t.clone()) }
+    }
+    list
+}
+
+fn ncc(g: Plane, t: Template, flat: f64) -> Plane {
+    if t.w > g.w || t.h > g.h { return Plane { w: 0, h: 0, v: [] } }
+    let ow = g.w - t.w + 1
+    let oh = g.h - t.h + 1
+    let num: Vec<f64> = Vec.filled(ow * oh, 0.0)
+    for y in 0..g.h {
+        for x in 0..g.w {
+            let p = g.v[y * g.w + x]
+            if p == 0.0 { continue }
+            let j0 = if y + 1 > t.h { y + 1 - t.h } else { 0 }
+            let i0 = if x + 1 > t.w { x + 1 - t.w } else { 0 }
+            for j in j0..min_u(y + 1, oh) {
+                for i in i0..min_u(x + 1, ow) { num[j * ow + i] += p * t.v[(y - j) * t.w + x - i] }
+            }
+        }
+    }
+    let iw = g.w + 1
+    let s1: Vec<f64> = Vec.filled(iw * (g.h + 1), 0.0)
+    let s2: Vec<f64> = Vec.filled(iw * (g.h + 1), 0.0)
+    for y in 0..g.h {
+        let a = 0.0
+        let b = 0.0
+        for x in 0..g.w {
+            let p = g.v[y * g.w + x]
+            a += p
+            b += p * p
+            s1[(y + 1) * iw + x + 1] = s1[y * iw + x + 1] + a
+            s2[(y + 1) * iw + x + 1] = s2[y * iw + x + 1] + b
+        }
+    }
+    let n = (t.w * t.h).to_f64()
+    for j in 0..oh {
+        for i in 0..ow {
+            let (p, q) = (j * iw + i, (j + t.h) * iw + i)
+            let a = s1[q + t.w] - s1[p + t.w] - s1[q] + s1[p]
+            let b = s2[q + t.w] - s2[p + t.w] - s2[q] + s2[p]
+            let dev2 = max_f(b - a * a / n, 0.0)
+            let at = j * ow + i
+            num[at] = if std.f64.sqrt(dev2 / n) < max_f(flat, 0.000001) { 0.0 } else { num[at] / (std.f64.sqrt(dev2) * t.norm) }
+        }
+    }
+    Plane { w: ow, h: oh, v: num }
+}
+
+fn plane_max(p: Plane) -> f64 {
+    let best = -1.0
+    for x in p.v { if x > best { best = x } }
+    best
+}
+
+pub fn best_match(g: Plane, list: [Template], near: Option<f64>) -> Match {
+    let best = Match { score: -1.0, scale: 0.0 }
+    if stddev(g.v) < 0.005 { return best }
+    for t in list {
+        if near is .Some(s) { if abs_f(t.scale - s) > 0.105 { continue } }
+        let sc = plane_max(ncc(g, t, 0.005))
+        if sc > best.score { best = Match { score: sc, scale: t.scale } }
+    }
+    best
+}
+
+fn diamond_pattern(d: u64) -> Plane {
+    let df = d.to_f64()
+    let c = (df - 1.0) / 2.0
+    let v: Vec<f64> = []
+    for y in 0..d {
+        for x in 0..d {
+            let dist = abs_f(y.to_f64() - c) + abs_f(x.to_f64() - c)
+            let q = (dist - 0.433 * df) / max_f(0.85, df * 0.055)
+            v.push(std.f64.exp(0.0 - q * q))
+        }
+    }
+    Plane { w: d, h: d, v }
+}
+
+fn crop(p: Plane, x0: u64, y0: u64, w: u64, h: u64) -> Plane {
+    let v: Vec<f64> = Vec.with_capacity(w * h)
+    for y in y0..y0 + h { for x in x0..x0 + w { v.push(p.v[y * p.w + x]) } }
+    Plane { w, h, v }
+}
+
+fn diamond_tips(lum: Plane, d: u64) -> f64 {
+    let k = max_u(3, trunc_u(0.23 * d.to_f64() + 0.5))
+    let a = trunc_u(0.2 * d.to_f64() + 0.5)
+    if d < 12 || lum.h < d || lum.w < d { return 0.0 }
+    let pat = diamond_pattern(d)
+    let up_p = crop(pat, a, 0, d - 2 * a, k)
+    let dn_p = crop(pat, a, d - k, d - 2 * a, k)
+    let .Some(up_t) = make_template(move up_p.v, d - 2 * a, k, 1.0) else { return 0.0 }
+    let .Some(dn_t) = make_template(move dn_p.v, d - 2 * a, k, 1.0) else { return 0.0 }
+    let up = ncc(crop(lum, a, 0, lum.w - 2 * a, lum.h - d + k), up_t, 0.0)
+    let dn = ncc(crop(lum, a, d - k, lum.w - 2 * a, lum.h - d + k), dn_t, 0.0)
+    let best = 0.0
+    for i in 0..min_u(up.v.len(), dn.v.len()) { best = max_f(best, min_f(up.v[i], dn.v[i])) }
+    best
+}
+
+pub fn match_diamond(img: Img) -> f64 {
+    let f = max_u(1, (min_u(img.w, img.h) + 63) / 64)
+    let (w, h) = (img.w / f, img.h / f)
+    if min_u(w, h) < 8 { return 0.0 }
+    let v: Vec<f64> = Vec.with_capacity(w * h)
+    for y in 0..h {
+        for x in 0..w {
+            let s = 0.0
+            for j in 0..f { for i in 0..f { s += luma_at(img, x * f + i, y * f + j) } }
+            v.push(std.f64.floor(s / (f * f).to_f64() + 0.5))
+        }
+    }
+    let lum = Plane { w, h, v }
+    let contrast = stddev(lum.v)
+    if contrast < 6.0 { return 0.0 }
+    let dmax = min_u(w, h)
+    let dmin = max_u(8, trunc_u(dmax.to_f64() * 0.55 + 0.5))
+    let step: u64 = if dmax - dmin <= 24 { 1 } else { 2 }
+    let best = 0.0
+    if contrast >= 19.0 {
+        let d = dmin
+        while d <= dmax {
+            let p = diamond_pattern(d)
+            if make_template(move p.v, d, d, 1.0) is .Some(t) { best = max_f(best, plane_max(ncc(lum, t, 19.0))) }
+            d += step
+        }
+    }
+    if best < 0.40 {
+        let d = max_u(12, dmin)
+        while d <= dmax {
+            let s = diamond_tips(lum, d)
+            if s >= 0.70 { return s }
+            d += step
+        }
+    }
+    best
+}

@@ -1,0 +1,758 @@
+namespace gujaboss
+
+const VERSION: str = "0.1.0"
+const TICK: f64 = 0.05
+const BG: u32 = 0x111315
+const PANEL: u32 = 0x1b1e22
+const GOLD: u32 = 0xe3cf94
+const GOLD_DIM: u32 = 0x4b5058
+const TEXT: u32 = 0xe6e6e6
+const KEY: u32 = 0x010101
+const HP_TEXT: u32 = 0xff6b6b
+const QI_TEXT: u32 = 0xbfe9ff
+const PANEL_W: i64 = 452
+const PANEL_H: i64 = 452
+
+@derive(Copy, Eq, Show)
+enum Area { Hp, Qi, Icon }
+
+@derive(Copy, Eq, Show)
+enum Act {
+    Drag, Close, Minimize, Mark { area: Area }, Recalibrate
+    Overlay, ShowHp, ShowQi, AutoHide, TimerOn, Reset, Hotkey
+    Sens, Font, Match, HideLess, HideMore
+}
+
+@derive(Copy)
+struct Hit { act: Act, x: i32, y: i32, w: i32, h: i32 }
+
+struct Tag {
+    hwnd: u64
+    canvas: Option<Canvas> = Option.None
+    font: u64 = 0
+    font_size: i64 = 0
+    shown: bool = false
+    text: str = ""
+    cx: i64 = 0
+    cy: i64 = 0
+    w: i64 = 10
+    h: i64 = 10
+    grip: Option<Spot> = Option.None
+}
+
+struct Fonts { small: u64, plain: u64, bold: u64, title: u64, mono: u64, prompt: u64 }
+
+@derive(Copy)
+struct Marking { hwnd: u64, area: Area, canvas: Canvas, from_p: Option<Spot> }
+
+@derive(Copy)
+struct Pending { due: f64, area: Option<Area>, x: i64, y: i64, w: i64, h: i64 }
+
+struct App {
+    cfg: Config
+    dir: str
+    engine: Engine
+    base_icon: Option<Plane>
+    screen_w: i64
+    screen_h: i64
+    dpi: i64
+    fonts: Fonts
+    panel: u64
+    canvas: Canvas
+    hits: Vec<Hit> = []
+    tags: Vec<Tag>
+    cls_mark: u64
+    marking: Option<Marking> = Option.None
+    pending: Option<Pending> = Option.None
+    listening: bool = false
+    key_was_down: bool = true
+    slide: Option<Act> = Option.None
+    move_grip: Option<Spot> = Option.None
+    status: str = ""
+    status_until: f64 = 0.0
+    dirty: bool = true
+    save_at: Option<f64> = Option.None
+    seen_hp: Option<Img> = Option.None
+    seen_qi: Option<Img> = Option.None
+    seen_icon: Option<Img> = Option.None
+    quit: bool = false
+}
+
+fn now_s() -> f64 needs { Win } {
+    let (c, f) = (0i64, 1i64)
+    let _ = Win.counter(mut c)
+    let _ = Win.frequency(mut f)
+    c.to_f64() / f.to_f64()
+}
+
+fn mouse() -> Spot needs { Win } {
+    let p = Point {}
+    let _ = Win.cursor_pos(mut p)
+    Spot { x: p.x.to_i64(), y: p.y.to_i64() }
+}
+
+fn App.say(mut a: App, s: str, now: f64) {
+    a.status = s.clone()
+    a.status_until = now + 4.0
+    a.dirty = true
+}
+
+fn App.touch(mut a: App, now: f64) {
+    a.save_at = .Some(now + 0.3)
+    a.dirty = true
+}
+
+fn App.save(mut a: App, now: f64) needs { Win, std.sys.Fs } {
+    a.save_at = .None
+    let path = "${a.dir}gujaboss_super_lite.json"
+    let temp = "$path.tmp"
+    let text = std.json.format_pretty(std.json.encode(a.cfg)) ?? std.json.encode(a.cfg)
+    let ok = try {
+        std.sys.write_text(temp, text)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { ok = Win.move_file(wide(temp), wide(path), 9) != 0 }
+    if !ok { a.say("Could not save settings. Is this folder read-only?", now) }
+}
+
+fn Tag.paint(t: Tag) needs { Win } { if t.canvas is .Some(c) { c.show(t.hwnd) } }
+
+fn Tag.hide(mut t: Tag) needs { Win } {
+    if t.shown {
+        let _ = Win.show_window(t.hwnd, 0)
+        t.shown = false
+    }
+}
+
+fn Tag.update(mut t: Tag, text: str, color: u32, size: i64, at: Spot, sw: i64, sh: i64, dpi: i64) needs { Win } {
+    let fresh = false
+    if size != t.font_size {
+        if t.font != 0 { let _ = Win.delete_object(t.font) }
+        t.font = make_font("Segoe UI", size, true, dpi)
+        t.font_size = size
+        fresh = true
+    }
+    if text != t.text || fresh || t.canvas is .None {
+        let probe = Canvas.open(1, 1)
+        let m = probe.measure(t.font, text)
+        probe.close()
+        t.w = m.cx.to_i64() + 12
+        t.h = m.cy.to_i64() + 10
+        if t.canvas is .Some(old) { old.close() }
+        let c = Canvas.open(t.w.to_i32(), t.h.to_i32())
+        c.fill(0, 0, c.w, c.h, KEY)
+        let around: [(i32, i32); 8] = [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1), (-1, 1), (1, -1)]
+        for o in around { c.text(t.font, 6 + o.0, 5 + o.1, text, 0) }
+        c.text(t.font, 6, 5, text, color)
+        t.canvas = .Some(c)
+        t.text = text.clone()
+        fresh = true
+    }
+    let p = if t.grip is .Some(_) { Spot { x: t.cx, y: t.cy } } else { clamp_center(at, t.w, t.h, sw, sh) }
+    if fresh || p.x != t.cx || p.y != t.cy || !t.shown {
+        t.cx = p.x
+        t.cy = p.y
+        let _ = Win.set_pos(t.hwnd, -1, (p.x - t.w / 2).to_i32(), (p.y - t.h / 2).to_i32(), t.w.to_i32(), t.h.to_i32(), 0x50)
+        t.shown = true
+        t.paint()
+    }
+}
+
+fn App.spans(a: App, r: Region) -> Vec<Span> {
+    let out: Vec<Span> = []
+    for t in a.tags {
+        if !t.shown || t.cy * 2 + t.h - 10 <= r.y * 2 || t.cy * 2 - t.h + 10 >= (r.y + r.h) * 2 { continue }
+        let half = (t.w - 12) / 2 + 4
+        out.push(Span { a: t.cx - half - r.x, b: t.cx + half - r.x })
+    }
+    out
+}
+
+fn App.update_tags(mut a: App, now: f64) needs { Win } {
+    let on = a.cfg.show_overlay && !a.engine.hidden && a.marking is .None && a.pending is .None
+    let size = a.cfg.font_size
+    let bottom: Option<Spot> = .None
+    for i in 0..2u64 {
+        let area = if i == 0 { a.cfg.hp } else { a.cfg.qi }
+        let pct = if i == 0 { a.engine.hp_pct } else { a.engine.qi_pct }
+        let want = if i == 0 { a.cfg.show_hp } else { a.cfg.show_qi }
+        let color = if i == 0 { HP_TEXT } else { QI_TEXT }
+        let kept = if i == 0 { a.cfg.pos_hp } else { a.cfg.pos_qi }
+        let drawn = false
+        if area is .Some(r) {
+            let y = r.y + r.h + size * 2
+            bottom = .Some(if bottom is .Some(b) { Spot { x: b.x, y: std.num.max(b.y, y) } } else { Spot { x: r.x + r.w / 2, y } })
+            if pct is .Some(v) {
+                if on && want {
+                    let at = kept ?? Spot { x: r.x + r.w / 2, y: r.y + r.h / 2 }
+                    a.tags[i].update("${std.text.fmt_f64_fixed(v, 1)}%", color, size, at, a.screen_w, a.screen_h, a.dpi)
+                    drawn = true
+                }
+            }
+        }
+        if !drawn { a.tags[i].hide() }
+    }
+    if a.engine.shown_time(a.cfg.rules(), now) is .Some(t) {
+        if on {
+            let at = a.cfg.pos_timer ?? (bottom ?? Spot { x: a.screen_w / 2, y: 80 })
+            a.tags[2].update(fmt_time(t), 0xffffff, size + 6, at, a.screen_w, a.screen_h, a.dpi)
+            return
+        }
+    }
+    a.tags[2].hide()
+}
+
+fn App.grab(a: App, r: Option<Region>) -> Option<Img> needs { Win } {
+    let .Some(v) = r else { return .None }
+    if !region_fits(v, a.screen_w, a.screen_h) { return .None }
+    capture(v.x, v.y, v.w, v.h)
+}
+
+fn App.edge_area(a: App) -> Option<Region> {
+    let .Some(r) = a.cfg.hp else { return .None }
+    let x0 = std.num.max(r.x - 24, 0)
+    let y0 = std.num.max(r.y - 4, 0)
+    let x1 = std.num.min(r.x + r.w + 24, a.screen_w)
+    let y1 = std.num.min(r.y + r.h + 4, a.screen_h)
+    .Some(Region { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+}
+
+fn App.tick(mut a: App, now: f64) needs { Win } {
+    if a.marking is .None && a.pending is .None {
+        let timing = a.cfg.timer_on
+        let scan = timing && a.engine.frame_no % 2 == 1
+        let f = Frames {
+            hp: a.grab(a.cfg.hp)
+            qi: a.grab(a.cfg.qi)
+            icon: if scan { a.grab(a.cfg.icon) } else { .None }
+            edge: if timing && a.engine.phase != Phase.Run { a.grab(a.edge_area()) } else { .None }
+            hp_spans: if a.cfg.hp is .Some(r) { a.spans(r) } else { [] }
+            qi_spans: if a.cfg.qi is .Some(r) { a.spans(r) } else { [] }
+        }
+        let rules = a.cfg.rules()
+        a.engine.step(rules, mut f, now)
+        a.seen_hp = std.mem.take(mut f.hp)
+        a.seen_qi = std.mem.take(mut f.qi)
+        if f.icon is .Some(_) { a.seen_icon = std.mem.take(mut f.icon) }
+        if a.engine.diamond_confirmed && !a.cfg.diamond_confirmed {
+            a.cfg.diamond_confirmed = true
+            a.touch(now)
+        }
+    }
+    a.update_tags(now)
+}
+
+fn icon_from_png(bytes: [u8]) -> Option<Plane> {
+    let got: Option<image.Image> = try image.png_decode(bytes, image.Caps.default(), .Pillow)
+    let .Some(p) = got else { return .None }
+    let px: Vec<u8> = Vec.with_capacity(p.pixels.len())
+    for i in 0..p.pixels.len() / 4 {
+        let alpha = p.pixels[i * 4 + 3].to_u32()
+        for c in 0..3u64 { px.push(((p.pixels[i * 4 + 2 - c].to_u32() * alpha + 127) / 255).to_u8()) }
+        px.push(255u8)
+    }
+    icon_map(Img { w: p.w.to_u64(), h: p.h.to_u64(), px })
+}
+
+fn App.load_icon(mut a: App) needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read("${a.dir}icon_template.png") ?? []
+    if bytes.len() > 0 { a.base_icon = icon_from_png(bytes) }
+    if a.base_icon is .None { a.base_icon = icon_from_png(builtin_icon()) }
+}
+
+fn App.build_templates(mut a: App) {
+    a.engine.icon_scale = .None
+    if a.base_icon is .Some(base) {
+        let list = base_templates(base)
+        if a.cfg.hp is .Some(r) { add_templates(mut list, base, std.f64.floor(0.055 * r.w.to_f64() + 0.5)) }
+        if a.cfg.icon is .Some(r) { add_templates(mut list, base, std.num.min(r.w, r.h).to_f64()) }
+        a.engine.templates = move list
+    }
+}
+
+fn Area.name(k: Area) -> str { match k { .Hp => "HP", .Qi => "Qi", .Icon => "Icon" } }
+
+fn App.start_mark(mut a: App, area: Area) needs { Win } {
+    if a.marking is .Some(_) { return }
+    for t in mut a.tags { t.hide() }
+    let (w, h) = (a.screen_w.to_i32(), a.screen_h.to_i32())
+    let hwnd = Win.create_window(0x80088, a.cls_mark, wide("Mark"), 0x80000000, 0, 0, w, h, 0, 0, Win.module_handle(0), 0)
+    let _ = Win.set_layered(hwnd, 0, 77, 2)
+    let _ = Win.show_window(hwnd, 5)
+    let _ = Win.set_foreground(hwnd)
+    let _ = Win.set_focus(hwnd)
+    a.marking = .Some(Marking { hwnd, area, canvas: Canvas.open(w, h), from_p: .None })
+    a.paint_mark()
+}
+
+fn App.paint_mark(a: App) needs { Win } {
+    let .Some(m) = a.marking else { return }
+    let c = m.canvas
+    c.fill(0, 0, c.w, c.h, 0)
+    let what = if m.area is .Icon { "Drag a box around the boss icon. Esc to cancel" } else {
+        "Drag a box from the left end to the right end of the full ${m.area.name()} bar. Esc to cancel"
+    }
+    let size = c.measure(a.fonts.prompt, what)
+    c.text(a.fonts.prompt, (c.w - size.cx) / 2, 30, what, 0xffffff)
+    if m.from_p is .Some(p) {
+        let q = mouse()
+        let (x, y) = (std.num.min(p.x, q.x).to_i32(), std.num.min(p.y, q.y).to_i32())
+        let (w, h) = (std.num.max(p.x, q.x).to_i32() - x, std.num.max(p.y, q.y).to_i32() - y)
+        c.frame(x, y, w, h, 0x00ff66)
+        c.frame(x - 1, y - 1, w + 2, h + 2, 0x00ff66)
+    }
+    c.show(m.hwnd)
+}
+
+fn App.end_mark(mut a: App) needs { Win } {
+    if a.marking is .Some(m) {
+        let _ = Win.release_capture()
+        m.canvas.close()
+        let _ = Win.destroy_window(m.hwnd)
+    }
+    a.marking = .None
+}
+
+fn App.finish_mark(mut a: App, now: f64) needs { Win } {
+    let .Some(m) = a.marking else { return }
+    let .Some(p) = m.from_p else { return }
+    let q = mouse()
+    a.end_mark()
+    let r = Region { x: std.num.min(p.x, q.x), y: std.num.min(p.y, q.y), w: std.num.max(p.x, q.x) - std.num.min(p.x, q.x), h: std.num.max(p.y, q.y) - std.num.min(p.y, q.y) }
+    if r.w < 10 || r.h < 2 || !region_fits(r, a.screen_w, a.screen_h) {
+        a.say("Area too small.", now)
+        return
+    }
+    a.pending = .Some(Pending { due: now + 0.15, area: .Some(m.area), x: r.x, y: r.y, w: r.w, h: r.h })
+}
+
+fn App.learn(a: App, r: Region) -> Option<Region> needs { Win } {
+    if a.grab(.Some(r)) is .Some(img) { .Some(calibrate(img, r)) } else { .None }
+}
+
+fn App.finish_pending(mut a: App, p: Pending, now: f64) needs { Win } {
+    a.pending = .None
+    let .Some(area) = p.area else {
+        let done = false
+        if a.cfg.hp is .Some(r) { if a.learn(r) is .Some(n) { a.cfg.hp = .Some(n); done = true } }
+        if a.cfg.qi is .Some(r) { if a.learn(r) is .Some(n) { a.cfg.qi = .Some(n); done = true } }
+        a.say(if done { "Colours recalibrated." } else { "Nothing to recalibrate." }, now)
+        a.touch(now)
+        return
+    }
+    let r = Region { x: p.x, y: p.y, w: p.w, h: p.h }
+    if area is .Icon {
+        if a.grab(.Some(r)) is .Some(img) { r.diamond = match_diamond(img) >= 0.40 }
+        a.cfg.icon = .Some(r)
+        a.engine.icon_hits = 0
+    } else {
+        let .Some(n) = a.learn(r) else {
+            a.say("Could not capture bar pixels.", now)
+            return
+        }
+        if area is .Hp {
+            a.cfg.hp = .Some(n)
+            a.engine.hp_hist = []
+        } else {
+            a.cfg.qi = .Some(n)
+            a.engine.qi_hist = []
+        }
+    }
+    a.build_templates()
+    a.touch(now)
+    a.say("${area.name()} area saved.", now)
+}
+
+fn App.px(a: App, v: i64) -> i32 { (v * a.dpi / 96).to_i32() }
+
+fn App.hit(mut a: App, act: Act, x: i64, y: i64, w: i64, h: i64) {
+    let hit = Hit { act, x: a.px(x), y: a.px(y), w: a.px(w), h: a.px(h) }
+    a.hits.push(hit)
+}
+
+fn App.label(a: App, font: u64, x: i64, y: i64, s: str, color: u32) needs { Win } { a.canvas.text(font, a.px(x), a.px(y), s, color) }
+
+fn App.button(mut a: App, act: Act, x: i64, y: i64, w: i64, s: str) needs { Win } {
+    let c = a.canvas
+    c.fill(a.px(x), a.px(y), a.px(w), a.px(26), PANEL)
+    c.frame(a.px(x), a.px(y), a.px(w), a.px(26), GOLD_DIM)
+    let m = c.measure(a.fonts.bold, s)
+    c.text(a.fonts.bold, a.px(x) + (a.px(w) - m.cx) / 2, a.px(y) + (a.px(26) - m.cy) / 2, s, GOLD)
+    a.hit(act, x, y, w, 26)
+}
+
+fn App.check(mut a: App, act: Act, x: i64, y: i64, s: str, on: bool) needs { Win } {
+    let c = a.canvas
+    c.fill(a.px(x), a.px(y + 3), a.px(13), a.px(13), PANEL)
+    c.frame(a.px(x), a.px(y + 3), a.px(13), a.px(13), if on { GOLD } else { GOLD_DIM })
+    if on { c.fill(a.px(x + 3), a.px(y + 6), a.px(7), a.px(7), GOLD) }
+    a.label(a.fonts.plain, x + 20, y + 1, s, TEXT)
+    a.hit(act, x, y, 200, 20)
+}
+
+fn App.slider(mut a: App, act: Act, x: i64, y: i64, s: str, shown: str, part: f64) needs { Win } {
+    a.label(a.fonts.small, x, y, s, TEXT)
+    let c = a.canvas
+    let m = c.measure(a.fonts.small, shown)
+    c.text(a.fonts.small, a.px(x + 200) - m.cx, a.px(y), shown, GOLD)
+    c.fill(a.px(x), a.px(y + 20), a.px(200), a.px(6), PANEL)
+    c.fill(a.px(x) + (a.px(190).to_f64() * clamp_f(part, 0.0, 1.0)).to_i32(), a.px(y + 16), a.px(10), a.px(14), GOLD)
+    a.hit(act, x, y + 14, 200, 18)
+}
+
+fn App.preview(a: App, img: Option<Img>, x: i64, y: i64, w: i64, h: i64, k: Option<u64>) needs { Win } {
+    a.canvas.fill(a.px(x), a.px(y), a.px(w), a.px(h), PANEL)
+    if img is .Some(i) {
+        let info = BitmapInfo { width: i.w.to_i32(), height: 0 - i.h.to_i32() }
+        let _ = Win.stretch_bits(a.canvas.dc, a.px(x), a.px(y), a.px(w), a.px(h), 0, 0, i.w.to_i32(), i.h.to_i32(), i.px, info, 0, 0x00CC0020)
+        if k is .Some(at) {
+            let off = (a.px(w).to_f64() * min_f(at.to_f64() / i.w.to_f64(), 0.995)).to_i32()
+            a.canvas.fill(a.px(x) + off, a.px(y), 1, a.px(h), 0x00ff00)
+        }
+    }
+}
+
+fn App.status_line(a: App, now: f64) -> str {
+    if now < a.status_until { return a.status.clone() }
+    if a.cfg.hp is .None && a.cfg.qi is .None { return "Mark the HP and Qi bars while they are full." }
+    for r in [a.cfg.hp, a.cfg.qi, a.cfg.icon] {
+        if r is .Some(v) { if !region_fits(v, a.screen_w, a.screen_h) { return "A marked area is off this screen. Mark it again." } }
+    }
+    let s = ""
+    if a.engine.hp_pct is .Some(v) { s.push("HP ${std.text.fmt_f64_fixed(v, 1)}%") }
+    if a.engine.qi_pct is .Some(v) {
+        if s.len() > 0 { s.push("  |  ") }
+        s.push("Qi ${std.text.fmt_f64_fixed(v, 1)}%")
+    }
+    if a.engine.bar is .Shield { s.push("  (shield phase)") }
+    if a.engine.bar is .Gone { s.push("  (bar not visible)") }
+    s
+}
+
+fn App.draw(mut a: App, now: f64) needs { Win } {
+    a.hits.clear()
+    let c = a.canvas
+    c.fill(0, 0, c.w, c.h, BG)
+    c.frame(0, 0, c.w, c.h, GOLD)
+    a.label(a.fonts.title, 12, 7, "GUJABOSS SUPER LITE", GOLD)
+    a.label(a.fonts.small, 192, 12, "v$VERSION", GOLD_DIM)
+    a.label(a.fonts.title, PANEL_W - 62, 5, "–", GOLD)
+    a.label(a.fonts.title, PANEL_W - 28, 6, "×", GOLD)
+    a.hit(.Close, PANEL_W - 38, 0, 38, 34)
+    a.hit(.Minimize, PANEL_W - 76, 0, 38, 34)
+    a.hit(.Drag, 0, 0, PANEL_W - 76, 34)
+    c.fill(0, a.px(35), c.w, 1, GOLD)
+
+    let x: i64 = 12
+    a.button(.Mark { area: .Hp }, x, 46, 200, "Mark HP bar")
+    a.button(.Mark { area: .Qi }, x, 76, 200, "Mark Qi bar")
+    a.button(.Recalibrate, x, 106, 200, "Recalibrate colours")
+    a.check(.Overlay, x, 140, "Show overlay", a.cfg.show_overlay)
+    a.check(.ShowHp, x, 161, "Show HP %", a.cfg.show_hp)
+    a.check(.ShowQi, x, 182, "Show Qi %", a.cfg.show_qi)
+    a.label(a.fonts.bold, x, 206, "HP", GOLD)
+    a.preview(a.seen_hp, x, 224, 200, 24, .Some(a.engine.hp_k_last))
+    a.label(a.fonts.bold, x, 252, "Qi", GOLD)
+    a.preview(a.seen_qi, x, 270, 200, 24, .Some(a.engine.qi_read.k))
+    a.slider(.Sens, x, 302, "Sensitivity", std.text.fmt_f64_fixed(a.cfg.sens, 1), (a.cfg.sens - 0.4) / 2.6)
+    a.slider(.Font, x, 338, "Font size", "${a.cfg.font_size}", (a.cfg.font_size - 8).to_f64() / 32.0)
+    a.check(.AutoHide, x, 376, "Auto hide after", a.cfg.auto_hide)
+    a.hits[a.hits.len() - 1].w = a.px(112)
+    a.button(.HideLess, x + 118, 373, 22, "-")
+    a.label(a.fonts.plain, x + 143, 377, std.text.fmt_f64_fixed(a.cfg.hide_after, 1), GOLD)
+    a.button(.HideMore, x + 178, 373, 22, "+")
+
+    let t: i64 = 240
+    c.frame(a.px(228), a.px(46), a.px(212), a.px(353), GOLD_DIM)
+    a.check(.TimerOn, t, 54, "Enable timer", a.cfg.timer_on)
+    a.button(.Mark { area: .Icon }, t, 80, 188, "Mark icon area")
+    a.button(.Reset, t, 110, 90, "Reset timer")
+    a.button(.Hotkey, t + 94, 110, 94, if a.listening { "Press a key" } else { "Key: ${a.cfg.reset_key}" })
+    a.slider(.Match, t - 6, 146, "Icon match", std.text.fmt_f64_fixed(a.cfg.match_thr, 2), (a.cfg.match_thr - 0.4) / 0.55)
+    if a.engine.shown_time(a.cfg.rules(), now) is .Some(v) {
+        let s = fmt_time(v)
+        let m = c.measure(a.fonts.mono, s)
+        c.text(a.fonts.mono, a.px(334) - m.cx / 2, a.px(196), s, GOLD)
+    }
+    let m = c.measure(a.fonts.plain, a.engine.icon_text)
+    c.text(a.fonts.plain, a.px(334) - m.cx / 2, a.px(240), a.engine.icon_text, TEXT)
+    if a.cfg.icon is .Some(_) { a.preview(a.seen_icon, 310, 268, 48, 48, .None) }
+    c.fill(a.px(12), a.px(410), a.px(PANEL_W - 24), 1, GOLD_DIM)
+    a.label(a.fonts.plain, 12, 420, a.status_line(now), TEXT)
+    c.show(a.panel)
+    a.dirty = false
+}
+
+fn App.slide_to(mut a: App, act: Act, x: i32, now: f64) {
+    let hit = Hit { act, x: 0, y: 0, w: 1, h: 0 }
+    for h in a.hits { if h.act == act { hit = h } }
+    let p = clamp_f((x - hit.x).to_f64() / hit.w.to_f64(), 0.0, 1.0)
+    if act is .Sens { a.cfg.sens = round1(0.4 + p * 2.6) }
+    if act is .Font { a.cfg.font_size = 8 + std.f64.floor(p * 32.0 + 0.5).to_i64() }
+    if act is .Match { a.cfg.match_thr = std.f64.floor((0.4 + p * 0.55) * 100.0 + 0.5) / 100.0 }
+    a.touch(now)
+}
+
+fn App.press(mut a: App, act: Act, x: i32, now: f64) needs { Win } {
+    a.dirty = true
+    match act {
+        .Drag => {
+            let r = Rect {}
+            let _ = Win.window_rect(a.panel, mut r)
+            let q = mouse()
+            a.move_grip = .Some(Spot { x: q.x - r.left.to_i64(), y: q.y - r.top.to_i64() })
+            let _ = Win.set_capture(a.panel)
+        }
+        .Close => { a.quit = true }
+        .Minimize => { let _ = Win.show_window(a.panel, 6) }
+        .Mark { area } => { a.start_mark(area) }
+        .Recalibrate => {
+            for t in mut a.tags { t.hide() }
+            a.pending = .Some(Pending { due: now + 0.15, area: .None, x: 0, y: 0, w: 0, h: 0 })
+        }
+        .Overlay => { a.cfg.show_overlay = !a.cfg.show_overlay; a.touch(now) }
+        .ShowHp => { a.cfg.show_hp = !a.cfg.show_hp; a.touch(now) }
+        .ShowQi => { a.cfg.show_qi = !a.cfg.show_qi; a.touch(now) }
+        .AutoHide => { a.cfg.auto_hide = !a.cfg.auto_hide; a.touch(now) }
+        .TimerOn => {
+            a.cfg.timer_on = !a.cfg.timer_on
+            let rules = a.cfg.rules()
+            a.engine.reset(rules, true)
+            a.engine.need_absent = false
+            a.touch(now)
+        }
+        .Reset => { let rules = a.cfg.rules(); a.engine.reset(rules, true) }
+        .Hotkey => { a.listening = true; let _ = Win.set_focus(a.panel) }
+        .Sens | .Font | .Match => {
+            a.slide = .Some(act)
+            let _ = Win.set_capture(a.panel)
+            a.slide_to(act, x, now)
+        }
+        .HideLess => { a.cfg.hide_after = clamp_f(a.cfg.hide_after - 0.5, 0.5, 120.0); a.touch(now) }
+        .HideMore => { a.cfg.hide_after = clamp_f(a.cfg.hide_after + 0.5, 0.5, 120.0); a.touch(now) }
+    }
+}
+
+fn lo_word(v: i64) -> i32 { (v & 0xFFFF).to_i16().to_i32() }
+fn hi_word(v: i64) -> i32 { ((v >> 16i64) & 0xFFFF).to_i16().to_i32() }
+
+fn held(vk: i32) -> bool needs { Win } { Win.key_state(vk) < 0 }
+
+fn held_mods(vk: u32) -> gujaboss.Hotkey needs { Win } { gujaboss.Hotkey { ctrl: held(17), alt: held(18), shift: held(16), vk } }
+
+fn App.key(mut a: App, vk: u32, now: f64) needs { Win } {
+    if a.marking is .Some(_) {
+        if vk == 27 { a.end_mark() }
+        return
+    }
+    if !a.listening { return }
+    if vk != 27 {
+        if key_name(vk) is .None { return }
+        a.cfg.reset_key = held_mods(vk).text()
+        a.touch(now)
+    }
+    a.listening = false
+    a.key_was_down = true
+    a.dirty = true
+}
+
+fn App.poll_hotkey(mut a: App) needs { Win } {
+    if a.listening { return }
+    let .Some(k) = hotkey_parse(a.cfg.reset_key) else { return }
+    let down = held(k.vk.to_i32())
+    if down && !a.key_was_down && held_mods(k.vk) == k {
+        let rules = a.cfg.rules()
+        a.engine.reset(rules, true)
+        a.dirty = true
+    }
+    a.key_was_down = down
+}
+
+fn App.panel_msg(mut a: App, m: Msg, now: f64) needs { Win } {
+    let (x, y) = (lo_word(m.lparam), hi_word(m.lparam))
+    if m.message == 0x201 || m.message == 0x203 {
+        let act: Option<Act> = .None
+        for h in a.hits { if act is .None && x >= h.x && y >= h.y && x < h.x + h.w && y < h.y + h.h { act = .Some(h.act) } }
+        if act is .Some(v) { a.press(v, x, now) }
+    }
+    if m.message == 0x200 {
+        if a.slide is .Some(v) { a.slide_to(v, x, now) }
+        if a.move_grip is .Some(g) {
+            let q = mouse()
+            let _ = Win.set_pos(a.panel, 0, (q.x - g.x).to_i32(), (q.y - g.y).to_i32(), 0, 0, 0x15)
+        }
+    }
+    if m.message == 0x202 {
+        if a.move_grip is .Some(_) {
+            let r = Rect {}
+            let _ = Win.window_rect(a.panel, mut r)
+            a.cfg.panel = .Some(Spot { x: r.left.to_i64(), y: r.top.to_i64() })
+            a.touch(now)
+        }
+        a.slide = .None
+        a.move_grip = .None
+        let _ = Win.release_capture()
+    }
+}
+
+fn App.move_tag(mut a: App, i: u64, drop_it: bool, now: f64) needs { Win } {
+    let .Some(g) = a.tags[i].grip else { return }
+    let q = mouse()
+    let p = clamp_center(Spot { x: q.x - g.x, y: q.y - g.y }, a.tags[i].w, a.tags[i].h, a.screen_w, a.screen_h)
+    if p.x != a.tags[i].cx || p.y != a.tags[i].cy {
+        a.tags[i].cx = p.x
+        a.tags[i].cy = p.y
+        let _ = Win.set_pos(a.tags[i].hwnd, -1, (p.x - a.tags[i].w / 2).to_i32(), (p.y - a.tags[i].h / 2).to_i32(), 0, 0, 0x11)
+    }
+    if !drop_it { return }
+    a.tags[i].grip = .None
+    let _ = Win.release_capture()
+    if i == 0 { a.cfg.pos_hp = .Some(p) }
+    if i == 1 { a.cfg.pos_qi = .Some(p) }
+    if i == 2 { a.cfg.pos_timer = .Some(p) }
+    a.touch(now)
+}
+
+fn App.tag_msg(mut a: App, i: u64, m: Msg, now: f64) needs { Win } {
+    if m.message == 0x201 {
+        let q = mouse()
+        a.tags[i].grip = .Some(Spot { x: q.x - a.tags[i].cx, y: q.y - a.tags[i].cy })
+        let _ = Win.set_capture(m.hwnd)
+    }
+    if m.message == 0x200 { a.move_tag(i, false, now) }
+    if m.message == 0x202 { a.move_tag(i, true, now) }
+}
+
+fn App.message(mut a: App, m: Msg, now: f64) needs { Win } {
+    if m.message == 0x12 { a.quit = true }
+    if m.message == 0x100 || m.message == 0x104 {
+        a.key(m.wparam.to_u32(), now)
+        if m.message == 0x104 && m.wparam != 115 { return }
+    }
+    let _ = Win.translate(m)
+    let _ = Win.dispatch(m)
+    if a.marking is .Some(k) {
+        if k.hwnd == m.hwnd {
+            if m.message == 0x201 {
+                a.marking = .Some(Marking { from_p: .Some(mouse()), ..k })
+                let _ = Win.set_capture(m.hwnd)
+            }
+            if m.message == 0x202 { a.finish_mark(now) } else { if m.message == 0x0F || (m.message == 0x200 && k.from_p is .Some(_)) { a.paint_mark() } }
+            return
+        }
+    }
+    if m.hwnd == a.panel {
+        if m.message == 0x0F { a.dirty = true }
+        a.panel_msg(m, now)
+        return
+    }
+    for i in 0..a.tags.len() {
+        if a.tags[i].hwnd == m.hwnd { if m.message == 0x0F { a.tags[i].paint() } else { a.tag_msg(i, m, now) } }
+    }
+}
+
+fn App.run(mut a: App) needs { Win, std.sys.Fs } {
+    let next = now_s()
+    let frame: u64 = 0
+    while !a.quit {
+        let wait_ms = clamp_f((next - now_s()) * 1000.0, 0.0, 20.0).to_u32()
+        let _ = Win.wait(0, 0, wait_ms, 0x4FF, 4)
+        let m = Msg {}
+        while Win.peek(mut m, 0, 0, 0, 1) != 0 { a.message(m, now_s()) }
+        if Win.is_window(a.panel) == 0 { a.quit = true }
+        a.poll_hotkey()
+        let now = now_s()
+        for i in 0..a.tags.len() { a.move_tag(i, !held(1) && !held(2), now) }
+        if a.pending is .Some(p) { if now >= p.due { a.finish_pending(p, now) } }
+        if now >= next {
+            next = max_f(next + TICK, now + 0.01)
+            a.tick(now)
+            frame += 1
+            if frame % 4 == 0 { a.dirty = true }
+        }
+        if a.dirty && Win.is_iconic(a.panel) == 0 { a.draw(now) }
+        if a.save_at is .Some(t) { if now >= t { a.save(now) } }
+    }
+    a.save(now_s())
+}
+
+fn window_class(name: str, cursor: u64) -> u64 needs { Win } {
+    let n = wide(name)
+    let bytes = n.len() * 2
+    let kept = Win.heap_alloc(Win.process_heap(), 8, bytes)
+    Win.copy_to(kept, n, bytes)
+    let proc = Win.proc_address(Win.load_library(wide("user32.dll")), std.bytes.of_str("DefWindowProcW\0"))
+    let atom = Win.register_class(WndClass { proc, instance: Win.module_handle(0), cursor: Win.load_cursor(0, cursor), name: kept })
+    atom.to_u64()
+}
+
+fn app_dir() -> str needs { Win } {
+    let buf: Vec<u16> = Vec.filled(4096, 0u16)
+    let n = Win.module_file(0, mut buf, 4096).to_u64()
+    while n > 0 && buf[n - 1] != 92 { n -= 1 }
+    std.utf16.utf16_to_utf8_lossy(buf.view_of()[0..n])
+}
+
+fn start() needs { Win, std.sys.Fs } {
+    let _ = Win.dpi_aware(-4)
+    let _ = Win.set_priority(Win.current_process(), 0x4000)
+    let dir = app_dir()
+    let cfg = Config {}
+    let note = ""
+    let _ = Win.move_file(wide("${dir}gujaboss_blood.json"), wide("${dir}gujaboss_super_lite.json"), 0)
+    let saved = std.sys.Fs.read_text("${dir}gujaboss_super_lite.json") ?? ""
+    if saved != "" {
+        let got: Option<Config> = try std.json.decode(saved)
+        match move got {
+            .Some(c) => { cfg = c }
+            .None => {
+                let _ = Win.move_file(wide("${dir}gujaboss_super_lite.json"), wide("${dir}gujaboss_super_lite.bad.json"), 1)
+                note = "Settings file was damaged. Kept as gujaboss_super_lite.bad.json."
+            }
+        }
+    }
+    cfg.tidy()
+    let dpi = Win.system_dpi().to_i64()
+    if dpi == 0 { dpi = 96 }
+    let (sw, sh) = (Win.metric(0).to_i64(), Win.metric(1).to_i64())
+    let arrow = window_class("GujabossPanel", 32512)
+    let hand = window_class("GujabossText", 32646)
+    let cross = window_class("GujabossMark", 32515)
+    let inst = Win.module_handle(0)
+    let (pw, ph) = ((PANEL_W * dpi / 96), (PANEL_H * dpi / 96))
+    let at = cfg.panel ?? Spot { x: (sw - pw) / 2, y: (sh - ph) / 2 }
+    let (vx, vy) = (Win.metric(76).to_i64(), Win.metric(77).to_i64())
+    let (vw, vh) = (Win.metric(78).to_i64(), Win.metric(79).to_i64())
+    if at.x < vx - pw + 60 || at.y < vy || at.x > vx + vw - 60 || at.y > vy + vh - 40 { at = Spot { x: (sw - pw) / 2, y: (sh - ph) / 2 } }
+    let panel = Win.create_window(0x40000, arrow, wide("Gujaboss Super Lite"), 0x800A0000, at.x.to_i32(), at.y.to_i32(), pw.to_i32(), ph.to_i32(), 0, 0, inst, 0)
+    if panel == 0 {
+        let _ = Win.message_box(0, wide("Gujaboss could not open its window."), wide("Gujaboss Super Lite"), 16)
+        return
+    }
+    let tags: Vec<Tag> = []
+    for _i in 0..3u64 {
+        let h = Win.create_window(0x8080088, hand, wide("Gujaboss text"), 0x80000000, 0, 0, 10, 10, 0, 0, inst, 0)
+        let _ = Win.set_layered(h, rgb(KEY), 255, 1)
+        tags.push(Tag { hwnd: h })
+    }
+    let now = now_s()
+    let a = App {
+        dir, engine: Engine.new(now), base_icon: .None, screen_w: sw, screen_h: sh, dpi
+        fonts: Fonts {
+            small: make_font("Segoe UI", 8, false, dpi), plain: make_font("Segoe UI", 9, false, dpi)
+            bold: make_font("Segoe UI", 9, true, dpi), title: make_font("Segoe UI", 11, true, dpi)
+            mono: make_font("Consolas", 20, true, dpi), prompt: make_font("Segoe UI", 16, false, dpi)
+        }
+        panel, canvas: Canvas.open(pw.to_i32(), ph.to_i32()), tags: move tags, cls_mark: cross, cfg: move cfg
+    }
+    a.engine.diamond_confirmed = a.cfg.diamond_confirmed
+    if a.cfg.diamond_confirmed { a.engine.diamond_encounters = 2 }
+    a.load_icon()
+    a.build_templates()
+    if note != "" { a.say(note, now) }
+    let _ = Win.show_window(panel, 5)
+    let _ = Win.set_foreground(panel)
+    a.run()
+}
+
+pub fn main() { provide { Win, std.sys.Host } { start() } }

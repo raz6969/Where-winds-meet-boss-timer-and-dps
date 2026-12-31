@@ -1,0 +1,171 @@
+namespace gujaboss
+
+@derive(Copy)
+@repr(C)
+pub struct Point { x: i32 = 0, y: i32 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct Msg { hwnd: u64 = 0, message: u32 = 0, wparam: u64 = 0, lparam: i64 = 0, time: u32 = 0, x: i32 = 0, y: i32 = 0, extra: u32 = 0 }
+
+@derive(Copy)
+@repr(C)
+pub struct WndClass {
+    style: u32 = 0, proc: u64 = 0, cls_extra: i32 = 0, wnd_extra: i32 = 0, instance: u64 = 0
+    icon: u64 = 0, cursor: u64 = 0, background: u64 = 0, menu: u64 = 0, name: u64 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct BitmapInfo {
+    size: u32 = 40, width: i32 = 0, height: i32 = 0, planes: u16 = 1, bits: u16 = 32, compression: u32 = 0
+    image: u32 = 0, xppm: i32 = 0, yppm: i32 = 0, used: u32 = 0, important: u32 = 0, color: u32 = 0
+}
+
+@derive(Copy)
+@repr(C)
+pub struct Size { cx: i32 = 0, cy: i32 = 0 }
+
+pub extern service Win {
+    fn load_library(@ptr name: [u16]) -> u64 = "LoadLibraryW";
+    fn proc_address(module: u64, @ptr name: [u8]) -> u64 = "GetProcAddress";
+    fn module_handle(name: u64) -> u64 = "GetModuleHandleW";
+    fn module_file(module: u64, @ptr mut buf: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn process_heap() -> u64 = "GetProcessHeap";
+    fn heap_alloc(heap: u64, flags: u32, n: u64) -> u64 = "HeapAlloc";
+    fn copy_to(dst: u64, @ptr src: [u16], n: u64) = "RtlMoveMemory";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn set_priority(p: u64, cls: u32) -> i32 = "SetPriorityClass";
+    fn counter(mut v: i64) -> i32 = "QueryPerformanceCounter";
+    fn frequency(mut v: i64) -> i32 = "QueryPerformanceFrequency";
+    fn move_file(@ptr from_p: [u16], @ptr to_p: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn register_class(c: WndClass) -> u16 = "RegisterClassW";
+    fn create_window(ex: u32, cls: u64, @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn destroy_window(w: u64) -> i32 = "DestroyWindow";
+    fn is_window(w: u64) -> i32 = "IsWindow";
+    fn show_window(w: u64, cmd: i32) -> i32 = "ShowWindow";
+    fn is_iconic(w: u64) -> i32 = "IsIconic";
+    fn set_pos(w: u64, after: i64, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn window_rect(w: u64, mut r: Rect) -> i32 = "GetWindowRect";
+    fn set_layered(w: u64, key: u32, alpha: u8, flags: u32) -> i32 = "SetLayeredWindowAttributes";
+    fn set_foreground(w: u64) -> i32 = "SetForegroundWindow";
+    fn set_focus(w: u64) -> u64 = "SetFocus";
+    fn peek(mut m: Msg, w: u64, lo: u32, hi: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn translate(m: Msg) -> i32 = "TranslateMessage";
+    fn dispatch(m: Msg) -> i64 = "DispatchMessageW";
+    fn wait(n: u32, handles: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
+    fn load_cursor(inst: u64, id: u64) -> u64 = "LoadCursorW";
+    fn set_capture(w: u64) -> u64 = "SetCapture";
+    fn release_capture() -> i32 = "ReleaseCapture";
+    fn cursor_pos(mut p: Point) -> i32 = "GetCursorPos";
+    fn key_state(vk: i32) -> i16 = "GetAsyncKeyState";
+    fn metric(i: i32) -> i32 = "GetSystemMetrics";
+    fn dpi_aware(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn system_dpi() -> u32 = "GetDpiForSystem";
+    fn get_dc(w: u64) -> u64 = "GetDC";
+    fn release_dc(w: u64, dc: u64) -> i32 = "ReleaseDC";
+    fn fill_rect(dc: u64, r: Rect, brush: u64) -> i32 = "FillRect";
+    fn frame_rect(dc: u64, r: Rect, brush: u64) -> i32 = "FrameRect";
+    fn message_box(w: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW";
+    fn compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC";
+    fn compatible_bitmap(dc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap";
+    fn select(dc: u64, obj: u64) -> u64 = "SelectObject";
+    fn delete_object(obj: u64) -> i32 = "DeleteObject";
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+    fn blit(dst: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, op: u32) -> i32 = "BitBlt";
+    fn get_bits(dc: u64, bmp: u64, start: u32, lines: u32, @ptr mut px: [u8], mut info: BitmapInfo, usage: u32) -> i32 = "GetDIBits";
+    fn stretch_bits(dc: u64, x: i32, y: i32, w: i32, h: i32, sx: i32, sy: i32, sw: i32, sh: i32, @ptr px: [u8], info: BitmapInfo, usage: u32, op: u32) -> i32 = "StretchDIBits";
+    fn solid_brush(color: u32) -> u64 = "CreateSolidBrush";
+    fn create_font(h: i32, w: i32, esc: i32, orient: i32, weight: i32, italic: u32, under: u32, strike: u32, charset: u32, out: u32, clip: u32, quality: u32, pitch: u32, @ptr face: [u16]) -> u64 = "CreateFontW";
+    fn set_text_color(dc: u64, color: u32) -> u32 = "SetTextColor";
+    fn set_bk_mode(dc: u64, mode: i32) -> i32 = "SetBkMode";
+    fn text_out(dc: u64, x: i32, y: i32, @ptr text: [u16], n: i32) -> i32 = "TextOutW";
+    fn text_size(dc: u64, @ptr text: [u16], n: i32, mut s: Size) -> i32 = "GetTextExtentPoint32W";
+}
+
+pub fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0u16)
+    v
+}
+
+pub fn rgb(c: u32) -> u32 { ((c & 0xFF) << 16u32) | (c & 0xFF00) | (c >> 16u32) }
+
+pub fn capture(x: i64, y: i64, w: i64, h: i64) -> Option<Img> needs { Win } {
+    if w <= 0 || h <= 0 { return .None }
+    let (iw, ih) = (w.to_i32(), h.to_i32())
+    let screen = Win.get_dc(0)
+    let dc = Win.compatible_dc(screen)
+    let bmp = Win.compatible_bitmap(screen, iw, ih)
+    let old = Win.select(dc, bmp)
+    let ok = Win.blit(dc, 0, 0, iw, ih, screen, x.to_i32(), y.to_i32(), 0x40CC0020) != 0
+    let _ = Win.select(dc, old)
+    let px: Vec<u8> = Vec.filled((w * h * 4).to_u64(), 0u8)
+    let info = BitmapInfo { width: iw, height: 0 - ih }
+    if ok { ok = Win.get_bits(dc, bmp, 0, ih.to_u32(), mut px, mut info, 0) == ih }
+    let _ = Win.delete_object(bmp)
+    let _ = Win.delete_dc(dc)
+    let _ = Win.release_dc(0, screen)
+    if ok { .Some(Img { w: w.to_u64(), h: h.to_u64(), px }) } else { .None }
+}
+
+@derive(Copy)
+pub struct Canvas { dc: u64, bmp: u64, old: u64, w: i32, h: i32 }
+
+pub fn Canvas.open(w: i32, h: i32) -> Canvas needs { Win } {
+    let screen = Win.get_dc(0)
+    let dc = Win.compatible_dc(screen)
+    let bmp = Win.compatible_bitmap(screen, w, h)
+    let old = Win.select(dc, bmp)
+    let _ = Win.release_dc(0, screen)
+    let _ = Win.set_bk_mode(dc, 1)
+    Canvas { dc, bmp, old, w, h }
+}
+
+pub fn Canvas.close(c: Canvas) needs { Win } {
+    let _ = Win.select(c.dc, c.old)
+    let _ = Win.delete_object(c.bmp)
+    let _ = Win.delete_dc(c.dc)
+}
+
+pub fn Canvas.show(c: Canvas, hwnd: u64) needs { Win } {
+    let dc = Win.get_dc(hwnd)
+    let _ = Win.blit(dc, 0, 0, c.w, c.h, c.dc, 0, 0, 0x00CC0020)
+    let _ = Win.release_dc(hwnd, dc)
+}
+
+pub fn Canvas.fill(c: Canvas, x: i32, y: i32, w: i32, h: i32, color: u32) needs { Win } {
+    let b = Win.solid_brush(rgb(color))
+    let _ = Win.fill_rect(c.dc, Rect { left: x, top: y, right: x + w, bottom: y + h }, b)
+    let _ = Win.delete_object(b)
+}
+
+pub fn Canvas.frame(c: Canvas, x: i32, y: i32, w: i32, h: i32, color: u32) needs { Win } {
+    let b = Win.solid_brush(rgb(color))
+    let _ = Win.frame_rect(c.dc, Rect { left: x, top: y, right: x + w, bottom: y + h }, b)
+    let _ = Win.delete_object(b)
+}
+
+pub fn Canvas.measure(c: Canvas, font: u64, s: str) -> Size needs { Win } {
+    let _ = Win.select(c.dc, font)
+    let t = wide(s)
+    let size = Size {}
+    let _ = Win.text_size(c.dc, t, (t.len() - 1).to_i32(), mut size)
+    size
+}
+
+pub fn Canvas.text(c: Canvas, font: u64, x: i32, y: i32, s: str, color: u32) needs { Win } {
+    let _ = Win.select(c.dc, font)
+    let _ = Win.set_text_color(c.dc, rgb(color))
+    let t = wide(s)
+    let _ = Win.text_out(c.dc, x, y, t, (t.len() - 1).to_i32())
+}
+
+pub fn make_font(face: str, points: i64, bold: bool, dpi: i64) -> u64 needs { Win } {
+    let h = 0 - (points * dpi + 36) / 72
+    Win.create_font(h.to_i32(), 0, 0, 0, if bold { 700 } else { 400 }, 0, 0, 0, 1, 0, 0, 4, 0, wide(face))
+}

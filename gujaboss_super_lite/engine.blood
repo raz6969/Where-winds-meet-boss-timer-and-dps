@@ -1,0 +1,555 @@
+namespace gujaboss
+
+const CONFIRM_TICKS: u64 = 4
+const STOP_CONFIRM: f64 = 2.0
+const SHIELD_ICON_WINDOW: f64 = 0.6
+const SHIELD_STOP_AFTER: f64 = 3.0
+const FILL_LOST_STOP: f64 = 20.0
+const HP_START_LAG: f64 = 0.1
+const GONE_BACK: f64 = 0.3
+const EDGE_LAG: f64 = 0.1
+const EDGE_STATIC: f64 = 1.0
+const EDGE_SUSTAIN: u64 = 3
+const EDGE_AHEAD: f64 = 4.0
+const EDGE_EXPIRE: f64 = 12.0
+const EDGE_MAX_DROP: f64 = 0.1
+const EDGE_UNDO: u64 = 4
+const EDGE_BEHIND: f64 = 8.0
+const HP_DIP_BEGIN: f64 = 0.9
+const HP_DIP_RECOVER: f64 = 0.6
+const HP_DIP_DONE: f64 = 2.0
+const HP_GONE_RESET: f64 = 6.0
+const HP_DIP_WINDOW: f64 = 12.0
+const HP_ZERO_MAX: f64 = 10.0
+const DIAMOND_THR: f64 = 0.40
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Run, Done }
+
+@derive(Copy)
+pub struct Rules {
+    hp: Option<Region>
+    qi: Option<Region>
+    icon: Option<Region>
+    sens: f64 = 1.0
+    match_thr: f64 = 0.6
+    timer_on: bool = true
+    auto_hide: bool = true
+    hide_after: f64 = 10.0
+}
+
+pub struct Frames {
+    hp: Option<Img>
+    qi: Option<Img>
+    icon: Option<Img>
+    edge: Option<Img>
+    hp_spans: Vec<Span>
+    qi_spans: Vec<Span>
+}
+
+@derive(Copy)
+struct EdgeAt { t: f64, len: i64 }
+
+pub struct Engine {
+    templates: Vec<Template> = []
+    frame_no: u64 = 0
+    phase: Phase = Phase.Idle
+    t0: f64 = 0.0
+    final_t: f64 = 0.0
+    hp_pct: Option<f64> = Option.None
+    qi_pct: Option<f64> = Option.None
+    hp_hist: Vec<f64> = []
+    qi_hist: Vec<f64> = []
+    bar: Look = Look.Gone
+    cand: Option<Look> = Option.None
+    cand_n: u64 = 0
+    cand_t: f64 = 0.0
+    state_t: f64 = 0.0
+    gone_since: Option<f64> = Option.None
+    nofill_since: Option<f64> = Option.None
+    hp_now: Option<Look> = Option.None
+    hp_shaded: bool = false
+    hp_seen: bool = false
+    hp_fill_last: f64 = 100.0
+    hp_k_last: u64 = 0
+    fill_last: f64 = 0.0
+    qi_cand: Option<Look> = Option.None
+    qi_read: Reading = Reading { look: Look.Gone, pct: 0.0, k: 0 }
+    qi_zero_n: u64 = 0
+    icon_scale: Option<f64> = Option.None
+    icon_hits: u64 = 0
+    icon_first: f64 = 0.0
+    icon_last: f64 = 0.0
+    icon_gone_since: Option<f64> = Option.None
+    icon_text: str = ""
+    need_absent: bool = false
+    diamond_encounters: u64 = 0
+    diamond_confirmed: bool = false
+    diamond_in: bool = false
+    diamond_miss: Option<f64> = Option.None
+    hp_start_t: Option<f64> = Option.None
+    dip_base: Option<f64> = Option.None
+    dip_first: Option<f64> = Option.None
+    edge_hist: Vec<EdgeAt> = []
+    edge_base: Option<i64> = Option.None
+    edge_t: Option<f64> = Option.None
+    edge_first: Option<f64> = Option.None
+    edge_cnt: u64 = 0
+    edge_back: u64 = 0
+    hidden: bool = false
+    start_src: str = ""
+    stop_reason: str = ""
+}
+
+pub fn Engine.new(now: f64) -> Engine { Engine { gone_since: .Some(now) } }
+
+fn since(t: Option<f64>, now: f64, d: f64) -> bool { if t is .Some(v) { now - v >= d } else { false } }
+
+fn push5(mut hist: Vec<f64>, v: f64) -> f64 {
+    hist.push(v)
+    while hist.len() > 5 { let _ = hist.remove(0) ?? 0.0 }
+    median(hist)
+}
+
+fn Engine.icon_ready(e: Engine, r: Rules) -> bool { r.icon is .Some(_) && (e.templates.len() > 0 || e.diamond_confirmed) }
+
+fn Engine.edge_reset(mut e: Engine) {
+    e.edge_hist.clear()
+    e.edge_base = .None
+    e.edge_t = .None
+    e.edge_first = .None
+    e.edge_cnt = 0
+    e.edge_back = 0
+}
+
+fn Engine.track_reset(mut e: Engine) {
+    e.edge_reset()
+    e.dip_base = .None
+    e.dip_first = .None
+}
+
+fn Engine.vote(mut e: Engine, c: Look, now: f64) {
+    if e.cand == .Some(c) {
+        e.cand_n += 1
+    } else {
+        e.cand = .Some(c)
+        e.cand_n = 1
+        e.cand_t = now
+    }
+    if c != e.bar && e.cand_n >= CONFIRM_TICKS {
+        e.bar = c
+        e.state_t = e.cand_t
+        e.gone_since = if c is .Gone { .Some(e.cand_t) } else { .None }
+    }
+}
+
+fn Engine.hp_track(mut e: Engine, r: Rules, now: f64) {
+    if e.phase is .Run || e.hp_start_t is .Some(_) || !r.timer_on { return }
+    let smooth = e.hp_pct ?? 0.0
+    let .Some(base) = e.dip_base else {
+        e.dip_base = .Some(smooth)
+        e.dip_first = .None
+        return
+    }
+    if smooth > base {
+        e.dip_base = .Some(smooth)
+        e.dip_first = .None
+        return
+    }
+    let dip = base - smooth
+    if dip < HP_DIP_RECOVER {
+        e.dip_first = .None
+        return
+    }
+    if e.dip_first is .None {
+        if dip < HP_DIP_BEGIN { return }
+        e.dip_first = .Some(now)
+    }
+    let first = e.dip_first ?? now
+    if now - first > HP_DIP_WINDOW {
+        e.dip_base = .Some(smooth)
+        e.dip_first = .None
+        return
+    }
+    if dip >= HP_DIP_DONE { e.hp_start_t = .Some(first - HP_START_LAG) }
+}
+
+fn Engine.probe_qi(mut e: Engine, r: Rules, mut f: Frames) {
+    e.qi_cand = .None
+    let .Some(q) = r.qi else { return }
+    let spans = f.qi_spans.clone()
+    let .Some(img) = std.mem.take(mut f.qi) else { return }
+    let seen: Option<Look> = if spans.len() > 0 { .Some(region_look(img, band_rows(img, q))) } else { .None }
+    hide_own_text(mut img, q, r.sens, spans)
+    e.qi_read = bar_cand(img, q, r.sens)
+    let look = e.qi_read.look
+    if look != Look.Fill { if seen is .Some(s) { look = s } }
+    e.qi_cand = .Some(look)
+    f.qi = .Some(move img)
+}
+
+fn Engine.update_hp(mut e: Engine, r: Rules, mut f: Frames, now: f64) -> bool {
+    let .Some(hp) = r.hp else { return false }
+    let spans = f.hp_spans.clone()
+    let run = e.phase is .Run
+    let .Some(img) = std.mem.take(mut f.hp) else { return false }
+    let seen: Option<Look> = if spans.len() > 0 { .Some(region_look(img, band_rows(img, hp))) } else { .None }
+    hide_own_text(mut img, hp, r.sens, spans)
+    let got = bar_cand(img, hp, r.sens)
+    let c = got.look
+    let raw = got.pct
+    e.hp_shaded = c is .Fill && !run && e.hp_pct is .Some(_) && bar_shaded(img, hp, got.k)
+    if e.hp_shaded {
+        raw = e.hp_pct ?? raw
+        e.edge_reset()
+    }
+    if c != Look.Fill { if seen is .Some(s) { c = s } }
+    if c is .Empty && run && e.hp_fill_last > HP_ZERO_MAX { c = .Gone }
+    e.hp_now = .Some(c)
+    if c is .Fill {
+        e.hp_k_last = got.k
+    } else {
+        if c is .Shield | .Gone && e.hp_k_last > 0 && (e.bar is .Fill || run) {
+            let m = measure(img, band_rows(img, hp), hp, r.sens)
+            let (kk, last, ww) = (m.k.to_f64(), e.hp_k_last.to_f64(), img.w.to_f64())
+            let near = max_f(8.0, 0.04 * ww)
+            let keep = if e.bar is .Fill {
+                m.k >= 3 && m.purity >= 0.8 && abs_f(kk - last) <= near
+            } else {
+                m.purity >= 0.9 && kk >= 0.05 * ww && last - 0.25 * ww <= kk && kk <= last + near
+            }
+            if keep {
+                c = .Fill
+                e.hp_k_last = m.k
+            }
+        }
+    }
+    if c is .Gone {
+        if e.qi_cand is .Some(q) {
+            let shield_ok = !run || !e.icon_ready(r) || now - e.icon_last < SHIELD_ICON_WINDOW
+            if q != Look.Gone && shield_ok { c = .Shield }
+        }
+    }
+    e.vote(c, now)
+    if !run && e.bar is .Gone && since(e.gone_since, now, HP_GONE_RESET) {
+        e.hp_start_t = .None
+        e.track_reset()
+    }
+    if c == e.bar {
+        if c is .Fill {
+            let v = push5(mut e.hp_hist, raw)
+            e.hp_pct = .Some(v)
+            e.hp_fill_last = v
+            e.hp_track(r, now)
+        } else {
+            if c is .Empty && e.hp_fill_last <= HP_ZERO_MAX {
+                e.hp_hist = [0.0]
+                e.hp_pct = .Some(0.0)
+            }
+        }
+    }
+    f.hp = .Some(move img)
+    true
+}
+
+fn Engine.update_qi(mut e: Engine, r: Rules, f: Frames, has_hp: bool) {
+    let .Some(q) = r.qi else { return }
+    let .Some(look) = e.qi_cand else { return }
+    if has_hp && e.hp_shaded { return }
+    if look is .Shield | .Gone {
+        let empty = if f.qi is .Some(img) { has_hp && e.hp_now == .Some(Look.Fill) && e.bar is .Fill && head_looks_empty(img, q, r.sens) } else { false }
+        if !empty {
+            e.qi_zero_n = 0
+            return
+        }
+        e.qi_zero_n += 1
+        if e.qi_zero_n >= CONFIRM_TICKS { e.qi_pct = .Some(push5(mut e.qi_hist, 0.0)) }
+        return
+    }
+    e.qi_zero_n = 0
+    if has_hp {
+        let steady = if e.cand is .Some(c) { c is .Fill | .Empty } else { false }
+        if !(e.bar is .Fill | .Empty) || !steady { return }
+    }
+    let v = if look is .Empty { 0.0 } else { e.qi_read.pct }
+    e.qi_pct = .Some(push5(mut e.qi_hist, v))
+}
+
+fn red_length(img: Img, hp: Region) -> i64 {
+    let c0 = if img.h > 4 { (img.h - 4) / 2 } else { 0 }
+    let c1 = min_u(c0 + 4, img.h)
+    let d_thr = max_f(12.0, min_f(60.0, 0.53 * (hp.ref_r - max_f(hp.ref_b, hp.ref_g))))
+    let r_thr = max_f(24.0, min_f(140.0, 0.66 * hp.ref_r))
+    let n: u64 = 0
+    let (first, last) = (0u64, 0u64)
+    for x in 0..img.w {
+        let hit: u64 = 0
+        for y in c0..c1 {
+            let rr = px_at(img, x, y, 2)
+            if rr - max_f(px_at(img, x, y, 0), px_at(img, x, y, 1)) > d_thr && rr > r_thr { hit += 1 }
+        }
+        if hit.to_f64() / (c1 - c0).to_f64() > 0.6 {
+            if n == 0 { first = x }
+            last = x
+            n += 1
+        }
+    }
+    if n >= 20 { (last - first + 1).to_i64() } else { 0 }
+}
+
+fn Engine.edge_scan(mut e: Engine, r: Rules, f: Frames, now: f64) {
+    let .Some(hp) = r.hp else { return }
+    let len: i64 = 0
+    if f.edge is .Some(img) {
+        if img.w < 100 || img.h < 6 { return }
+        len = red_length(img, hp)
+    } else {
+        return
+    }
+    if e.edge_base is .Some(b) { if len.to_f64() < (1.0 - EDGE_MAX_DROP) * b.to_f64() { return } }
+    if e.edge_t is .Some(t) {
+        if now - t > EDGE_EXPIRE {
+            e.edge_reset()
+            return
+        }
+        e.edge_back = if len >= (e.edge_base ?? 0) { e.edge_back + 1 } else { 0 }
+        if e.edge_back >= EDGE_UNDO {
+            e.edge_t = .None
+            e.edge_first = .None
+            e.edge_cnt = 0
+            e.edge_back = 0
+        }
+        return
+    }
+    e.edge_hist.push(EdgeAt { t: now, len })
+    while e.edge_hist.len() > 0 && now - e.edge_hist[0].t > EDGE_STATIC + 0.3 { let _ = e.edge_hist.remove(0) ?? EdgeAt { t: 0.0, len: 0 } }
+    let .Some(base) = e.edge_base else {
+        if e.edge_hist.len() >= 12 && now - e.edge_hist[0].t >= EDGE_STATIC {
+            let lens: Vec<f64> = []
+            for p in e.edge_hist { lens.push(p.len.to_f64()) }
+            let (lo, hi) = (percentile(lens, 0.0), percentile(lens, 100.0))
+            if lo > 100.0 && hi - lo <= 1.0 { e.edge_base = .Some(median(lens).to_i64()) }
+        }
+        return
+    }
+    if len > base + 1 {
+        e.edge_base = .None
+        e.edge_cnt = 0
+        e.edge_first = .None
+        return
+    }
+    if len <= base - 1 {
+        if e.edge_cnt == 0 { e.edge_first = .Some(now) }
+        e.edge_cnt += 1
+        if e.edge_cnt >= EDGE_SUSTAIN { e.edge_t = e.edge_first }
+    } else {
+        e.edge_cnt = 0
+        e.edge_first = .None
+    }
+}
+
+fn Engine.scan_icon(mut e: Engine, r: Rules, f: Frames, now: f64) {
+    let .Some(area) = r.icon else {
+        e.icon_text = "Mark the icon area"
+        return
+    }
+    if e.templates.len() == 0 && !area.diamond {
+        e.icon_text = "icon_template.png not found"
+        return
+    }
+    let red = false
+    let diamond = false
+    if f.icon is .Some(img) {
+        if e.templates.len() > 0 {
+            let g = redness(img)
+            let m = best_match(g, e.templates, e.icon_scale)
+            if m.score < r.match_thr && e.icon_scale is .Some(_) { m = best_match(g, e.templates, .None) }
+            if m.score >= r.match_thr {
+                red = true
+                e.icon_scale = .Some(m.scale)
+            }
+        }
+        if !red && area.diamond { diamond = match_diamond(img) >= DIAMOND_THR }
+    } else {
+        return
+    }
+    let trigger = false
+    if diamond {
+        e.diamond_miss = .None
+        if e.diamond_confirmed {
+            trigger = true
+        } else {
+            if e.bar is .Fill | .Empty && !e.diamond_in {
+                e.diamond_in = true
+                if e.diamond_encounters < 1 {
+                    e.diamond_encounters = 1
+                } else {
+                    e.diamond_encounters = 2
+                    e.diamond_confirmed = true
+                    trigger = true
+                }
+            }
+        }
+    } else {
+        if e.diamond_in && !red {
+            if e.diamond_miss is .None { e.diamond_miss = .Some(now) }
+            if e.bar is .Gone && since(e.gone_since, now, STOP_CONFIRM) && since(e.diamond_miss, now, STOP_CONFIRM) { e.diamond_in = false }
+        }
+    }
+    if red || trigger {
+        if red {
+            e.icon_hits += 1
+            if e.icon_hits == 1 { e.icon_first = now }
+        } else {
+            e.icon_hits = 0
+        }
+        e.icon_gone_since = .None
+        e.icon_last = now
+        e.icon_text = if red { "Boss icon found" } else { "" }
+        return
+    }
+    e.icon_hits = 0
+    if e.icon_gone_since is .None {
+        e.icon_gone_since = .Some(now)
+    } else {
+        if e.need_absent && since(e.icon_gone_since, now, 1.0) { e.need_absent = false }
+    }
+    e.icon_text = if diamond { "" } else { "Looking for boss icon" }
+}
+
+fn Engine.stop_end(e: Engine, r: Rules) -> f64 {
+    let end = e.gone_since ?? 0.0
+    if e.icon_ready(r) && abs_f(e.icon_last - end) <= 3.0 { max_f(e.icon_last, end - GONE_BACK) } else { end }
+}
+
+fn Engine.finish(mut e: Engine, end: f64, now: f64, why: str) {
+    e.final_t = max_f(end - e.t0, 0.0)
+    e.stop_reason = why.clone()
+    e.phase = .Done
+    e.hp_start_t = .None
+    e.track_reset()
+    if since(e.icon_gone_since, now, 1.0) {
+        e.need_absent = false
+    } else {
+        e.need_absent = true
+        e.icon_gone_since = .None
+    }
+    e.icon_hits = 0
+}
+
+pub fn Engine.reset(mut e: Engine, r: Rules, require_absent: bool) {
+    e.phase = .Idle
+    e.final_t = 0.0
+    e.icon_hits = 0
+    e.hp_start_t = .None
+    e.track_reset()
+    if require_absent {
+        e.icon_gone_since = .None
+        e.need_absent = r.icon is .Some(_)
+    }
+}
+
+fn Engine.start(mut e: Engine, by_icon: bool, now: f64) {
+    if by_icon {
+        e.t0 = e.icon_first
+        e.start_src = "icon"
+    } else {
+        e.t0 = (e.hp_start_t ?? now) - HP_START_LAG
+        e.start_src = "hp"
+        if e.edge_t is .Some(t) {
+            let est = t - EDGE_LAG
+            if e.t0 - est >= 0.0 - EDGE_BEHIND && e.t0 - est <= EDGE_AHEAD {
+                e.t0 = est
+                e.start_src = "edge"
+            }
+        }
+    }
+    e.hp_start_t = .None
+    e.track_reset()
+    e.phase = .Run
+    e.hp_seen = false
+    e.fill_last = now
+    e.icon_last = now
+}
+
+fn Engine.run_step(mut e: Engine, r: Rules, f: Frames, now: f64) {
+    let ready = e.icon_ready(r)
+    if e.bar is .Fill || e.qi_cand == .Some(Look.Fill) || (e.bar is .Empty && !ready) {
+        e.icon_last = now
+        e.icon_gone_since = .None
+    } else {
+        if e.frame_no % 2 == 0 { e.scan_icon(r, f, now) }
+    }
+    ready = e.icon_ready(r)
+    if e.bar is .Fill {
+        e.fill_last = now
+        if (e.hp_pct ?? 0.0) > 0.0 { e.hp_seen = true }
+    }
+    let absent = !ready || now - e.icon_last >= STOP_CONFIRM
+    if e.hp_seen {
+        if e.bar is .Gone && e.gone_since is .Some(_) {
+            if since(e.gone_since, now, STOP_CONFIRM) && absent { e.finish(e.stop_end(r), now, "gone") }
+        } else {
+            if e.bar is .Empty && ready && absent && e.hp_fill_last <= HP_ZERO_MAX {
+                e.finish(max_f(e.icon_last, e.state_t), now, "empty")
+            } else {
+                if e.bar is .Shield && ready && now - e.icon_last >= SHIELD_STOP_AFTER { e.finish(e.icon_last, now, "shield") }
+            }
+        }
+    }
+    if e.phase is .Run && e.bar != Look.Fill && now - e.fill_last >= FILL_LOST_STOP && (!ready || now - e.icon_last >= SHIELD_STOP_AFTER) {
+        e.finish(if ready { e.icon_last } else { e.fill_last }, now, "fill-lost")
+    }
+}
+
+fn Engine.timer_step(mut e: Engine, r: Rules, f: Frames, now: f64) {
+    if !r.timer_on {
+        e.icon_text = ""
+        return
+    }
+    if e.phase != Phase.Run {
+        if e.bar is .Fill && !e.hp_shaded { e.edge_scan(r, f, now) }
+        if e.frame_no % 2 == 0 { e.scan_icon(r, f, now) }
+        let by_icon = e.icon_hits >= 2 && (e.bar is .Fill || r.hp is .None)
+        if !e.need_absent && (by_icon || e.hp_start_t is .Some(_)) { e.start(by_icon, now) }
+    }
+    if e.phase is .Run { e.run_step(r, f, now) }
+}
+
+pub fn Engine.shown_time(e: Engine, r: Rules, now: f64) -> Option<f64> {
+    if !r.timer_on { return .None }
+    match e.phase {
+        .Idle => .None
+        .Done => .Some(e.final_t)
+        .Run => {
+            let pending = e.hp_seen && e.bar is .Gone && e.gone_since is .Some(_) && e.icon_ready(r) && now - e.icon_last >= 0.5
+            .Some(max_f((if pending { e.stop_end(r) } else { now }) - e.t0, 0.0))
+        }
+    }
+}
+
+pub fn Engine.step(mut e: Engine, r: Rules, mut f: Frames, now: f64) {
+    e.frame_no += 1
+    e.probe_qi(r, mut f)
+    let has_hp = e.update_hp(r, mut f, now)
+    e.update_qi(r, f, has_hp)
+    if e.bar is .Gone | .Shield || (e.bar is .Empty && e.phase != Phase.Run) {
+        if e.nofill_since is .None { e.nofill_since = .Some(now) }
+    } else {
+        e.nofill_since = .None
+    }
+    e.timer_step(r, f, now)
+    let gone = e.bar is .Gone && since(e.gone_since, now, r.hide_after)
+    let hide = r.auto_hide && has_hp && (gone || (e.phase != Phase.Run && since(e.nofill_since, now, r.hide_after)))
+    if hide && !e.hidden && e.phase is .Done { e.reset(r, false) }
+    e.hidden = hide
+}
+
+pub fn fmt_time(t: f64) -> str {
+    let v = max_f(t, 0.0)
+    let mins = trunc_u(v / 60.0)
+    let secs = std.text.fmt_f64_fixed(v - mins.to_f64() * 60.0, 2)
+    let pad = if secs.len() < 5 { "0" } else { "" }
+    let mp = if mins < 10 { "0" } else { "" }
+    "$mp$mins:$pad$secs"
+}

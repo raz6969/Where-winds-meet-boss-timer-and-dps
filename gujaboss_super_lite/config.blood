@@ -1,0 +1,102 @@
+namespace gujaboss
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Spot { x: i64, y: i64 }
+
+@derive(std.Json)
+pub struct Config {
+    hp: Option<Region> = Option.None
+    qi: Option<Region> = Option.None
+    icon: Option<Region> = Option.None
+    sens: f64 = 1.0
+    font_size: i64 = 8
+    match_thr: f64 = 0.6
+    timer_on: bool = true
+    show_overlay: bool = true
+    show_hp: bool = true
+    show_qi: bool = true
+    auto_hide: bool = true
+    hide_after: f64 = 10.0
+    reset_key: str = "F10"
+    pos_hp: Option<Spot> = Option.None
+    pos_qi: Option<Spot> = Option.None
+    pos_timer: Option<Spot> = Option.None
+    panel: Option<Spot> = Option.None
+    diamond_confirmed: bool = false
+}
+
+pub fn Config.tidy(mut c: Config) {
+    c.sens = clamp_f(c.sens, 0.4, 3.0)
+    c.match_thr = clamp_f(c.match_thr, 0.4, 0.95)
+    c.hide_after = clamp_f(c.hide_after, 0.5, 120.0)
+    if c.font_size < 8 { c.font_size = 8 }
+    if c.font_size > 40 { c.font_size = 40 }
+    if hotkey_parse(c.reset_key) is .None { c.reset_key = "F10" }
+}
+
+pub fn Config.rules(c: Config) -> Rules {
+    Rules {
+        hp: c.hp, qi: c.qi, icon: c.icon, sens: c.sens, match_thr: c.match_thr
+        timer_on: c.timer_on, auto_hide: c.auto_hide, hide_after: c.hide_after
+    }
+}
+
+pub fn region_fits(r: Region, w: i64, h: i64) -> bool {
+    r.w > 0 && r.h > 0 && r.x >= 0 && r.y >= 0 && r.w <= w && r.h <= h && r.x <= w - r.w && r.y <= h - r.h
+}
+
+@derive(Copy, Eq, Show)
+pub struct Hotkey { ctrl: bool = false, alt: bool = false, shift: bool = false, vk: u32 }
+
+struct KeyName { name: str, vk: u32 }
+
+fn key_names() -> Vec<KeyName> {
+    [
+        KeyName { name: "Space", vk: 32 }, KeyName { name: "Insert", vk: 45 }, KeyName { name: "Delete", vk: 46 }
+        KeyName { name: "Home", vk: 36 }, KeyName { name: "End", vk: 35 }, KeyName { name: "PageUp", vk: 33 }
+        KeyName { name: "PageDown", vk: 34 }, KeyName { name: "Tab", vk: 9 }, KeyName { name: "Backspace", vk: 8 }
+        KeyName { name: "Up", vk: 38 }, KeyName { name: "Down", vk: 40 }, KeyName { name: "Left", vk: 37 }
+        KeyName { name: "Right", vk: 39 }, KeyName { name: "Pause", vk: 19 }, KeyName { name: "ScrollLock", vk: 145 }
+    ]
+}
+
+pub fn key_name(vk: u32) -> Option<str> {
+    if vk >= 112 && vk <= 135 { return .Some("F${vk - 111}") }
+    if vk >= 96 && vk <= 105 { return .Some("KP_${vk - 96}") }
+    if (vk >= 48 && vk <= 57) || (vk >= 65 && vk <= 90) {
+        let s = ""
+        s.push_byte(vk.to_u8())
+        return .Some(s)
+    }
+    for k in key_names() { if k.vk == vk { return .Some(k.name.clone()) } }
+    .None
+}
+
+pub fn Hotkey.text(k: Hotkey) -> str {
+    let s = ""
+    if k.ctrl { s.push("Ctrl+") }
+    if k.alt { s.push("Alt+") }
+    if k.shift { s.push("Shift+") }
+    s.push(key_name(k.vk) ?? "?")
+    s
+}
+
+pub fn hotkey_parse(text: str) -> Option<Hotkey> {
+    let k = Hotkey { vk: 0 }
+    let parts = text.split("+")
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if i + 1 < parts.len() {
+            if p == "Ctrl" { k.ctrl = true } else { if p == "Alt" { k.alt = true } else { if p == "Shift" { k.shift = true } else { return .None } } }
+        } else {
+            for vk in 8u32..146 { if key_name(vk) is .Some(n) { if n == p { k.vk = vk } } }
+        }
+    }
+    if k.vk == 0 { .None } else { .Some(k) }
+}
+
+pub fn clamp_center(p: Spot, bw: i64, bh: i64, w: i64, h: i64) -> Spot {
+    let cx = std.num.max(bw / 2, std.num.min(p.x, w - (bw - bw / 2)))
+    let cy = std.num.max(bh / 2, std.num.min(p.y, h - (bh - bh / 2)))
+    Spot { x: cx, y: cy }
+}
